@@ -56,6 +56,26 @@ class Basis(unittest.TestCase):
         st.update(kw)
         return st
 
+    def _feed_zustaende(self):
+        """Der Fuetter-Bildschirm in seiner engsten Belegung und mit Karte."""
+        def feed(n_foods, n_amounts, result=None):
+            return {"loaded": True, "failed": False, "busy": False, "result": result,
+                    "last_line": "Vor 2 h · 1 Beutel Nass",
+                    "today_line": "Heute: 1½ Beutel Nass · 40 g Trocken",
+                    "unit": "Beutel",
+                    "foods": [{"id": i, "name": "Futter %d" % i, "selected": i == 0}
+                              for i in range(n_foods)],
+                    "amounts": [{"value": i + 1, "label": str(i + 1)}
+                                for i in range(n_amounts)]}
+        yield "feed", feed(3, 3)
+        yield "feed_voll", feed(4, 5)
+        yield "feed_karte", feed(3, 3, result={
+            "name": "1 Beutel Nass", "meta": "eingetragen", "kind": "ok",
+            "undoable": True})
+        yield "feed_fehler", feed(3, 3, result={
+            "name": "Nicht eingetragen", "meta": "Keine Verbindung", "kind": "err",
+            "undoable": False})
+
     def alle_bildschirme(self):
         for name, zeichnen in (
                 ("scan", lambda r: self.s.scan(self.d, self._state(), r)),
@@ -66,6 +86,10 @@ class Basis(unittest.TestCase):
                 ("history", lambda r: self.s.history(self.d, self._state(), r))):
             rects = {}
             zeichnen(rects)
+            yield name, rects
+        for name, feed in self._feed_zustaende():
+            rects = {}
+            self.s.feed(self.d, self._state(feed=feed), rects)
             yield name, rects
         rects = {}
         self.s.scan(self.d, self._state(), rects)

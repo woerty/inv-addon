@@ -9,7 +9,7 @@ from .api import API
 from .display import Display
 from .inputs import barcode_reader, touch_reader
 from .scanlog import ScanLog
-from .screens import Screens
+from .screens import Screens, ago_long, fmt_amount, fmt_portion
 from .scroll import ScrollView
 from .theme import Theme
 
@@ -20,7 +20,14 @@ FLASH_SECONDS = 0.2
 FRAME_SECONDS = 1.0 / FPS
 LOCATION_RETRY_INTERVAL = 30.0
 
-SCAN, LOCATIONS, HISTORY, MULT = "scan", "locations", "history", "mult"
+# Solange der Fuetter-Bildschirm offen ist, wird der Stand so oft neu geholt --
+# die andere Person kann inzwischen am Handy eingetragen haben.
+FEED_REFRESH_INTERVAL = 60.0
+# So lange bleibt die Bestaetigung mit "Rueckgaengig" stehen.
+FEED_CARD_SECONDS = 15.0
+FEED_MAX_FOODS, FEED_MAX_AMOUNTS = 4, 5
+
+SCAN, LOCATIONS, HISTORY, MULT, FEED = "scan", "locations", "history", "mult", "feed"
 
 
 def hit(rect, px, py):
@@ -28,6 +35,20 @@ def hit(rect, px, py):
 
 
 class App:
+    # Zustand des Fuetter-Bildschirms. Als Klassenwerte, damit auch eine ohne
+    # __init__ gebaute App (Tests) ihn hat; geaendert wird nur durch Zuweisen.
+    feed_status = None       # letzte Antwort von /cats/status
+    feed_fetched_at = 0.0    # monotonic, zum Weiterzaehlen von "vor X min"
+    feed_failed = False      # letzter Abruf gescheitert
+    feed_food = None         # gewaehlte Futter-ID; None = das erste
+    feed_result = None       # Karte nach dem Eintragen
+    feed_result_until = 0.0
+    feed_id = None           # ID der letzten Eintragung, fuer Rueckgaengig
+    feed_busy = False
+    _feed_fetch_running = False
+    _last_feed_fetch = 0.0
+    _rendered_feed = None
+
     def __init__(self, cfg):
         self.cfg = cfg
         self.display = Display(
@@ -288,6 +309,169 @@ class App:
         self.touch_activity()
         self.invalidate()
 
+    # ---------- Fuettern ----------
+
+    def _open_feed(self):
+        """Jedes Oeffnen beginnt gleich: erstes Futter. Eine vom letzten Mal
+        stehengebliebene Auswahl waere ein stiller Fehler."""
+        self.screen = FEED
+        self.feed_food = None
+        self.feed_result = None
+        self._refresh_feed_async()
+
+    def _refresh_feed_async(self):
+        if self._feed_fetch_running:
+            return
+        self._feed_fetch_running = True
+
+        def work():
+            try:
+                data = self.api.get_cat_status()
+                if isinstance(data, dict):
+                    self.feed_status = data
+                    self.feed_fetched_at = time.monotonic()
+                    self.feed_failed = False
+                    self.api_ok = True
+                else:
+                    self.feed_failed = True
+                    self.api_ok = False
+                self.invalidate()
+            finally:
+                self._last_feed_fetch = time.monotonic()
+                self._feed_fetch_running = False
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _feed_view(self, now):
+        """Was der Bildschirm zeigt -- und worauf sich Beruehrungen beziehen."""
+        st = self.feed_status
+        leer = {"loaded": False, "failed": self.feed_failed, "foods": [],
+                "amounts": [], "unit": "", "result": None, "busy": False,
+                "last_line": "", "today_line": ""}
+        if not isinstance(st, dict):
+            return leer
+        foods_roh = [f for f in list(st.get("foods") or [])[:FEED_MAX_FOODS]
+                     if isinstance(f, dict) and "id" in f]
+        gewaehlt = next((f for f in foods_roh if f["id"] == self.feed_food),
+                        foods_roh[0] if foods_roh else None)
+        foods = [{"id": f["id"], "name": f.get("name", "?"),
+                  "selected": f is gewaehlt} for f in foods_roh]
+        amounts, unit = [], ""
+        if gewaehlt is not None:
+            unit = gewaehlt.get("unit") or ""
+            amounts = [{"value": a, "label": fmt_amount(a)}
+                       for a in list(gewaehlt.get("amounts") or [])[:FEED_MAX_AMOUNTS]]
+
+        last = st.get("last")
+        if isinstance(last, dict):
+            alter = max(0.0, now - self.feed_fetched_at)
+            last_line = "%s · %s" % (
+                ago_long(last.get("seconds_ago", 0) + alter).capitalize(),
+                fmt_portion(last.get("amount", 0), last.get("unit"), last.get("food")))
+        else:
+            last_line = "Noch nichts eingetragen"
+        today = [x for x in (st.get("today") or []) if isinstance(x, dict)]
+        if today:
+            today_line = "Heute: " + " · ".join(
+                fmt_portion(x.get("amount", 0), x.get("unit"), x.get("food"))
+                for x in today)
+        else:
+            today_line = "Heute noch nichts"
+        return {"loaded": True, "failed": self.feed_failed, "foods": foods,
+                "amounts": amounts, "unit": unit, "result": self.feed_result,
+                "busy": self.feed_busy, "last_line": last_line,
+                "today_line": today_line}
+
+    def _feed_touch(self, px, py):
+        r = self._rects
+        view = self._rendered_feed
+        if view is None:
+            return
+        if hit(r.get("feed_undo"), px, py):
+            self._feed_undo()
+            return
+        if hit(r.get("feed_dismiss"), px, py):
+            self.feed_result = None
+            return
+        for i, rect in enumerate(r.get("ffoods", [])):
+            if hit(rect, px, py) and i < len(view["foods"]):
+                self.feed_food = view["foods"][i]["id"]
+                self.feed_result = None
+                return
+        for i, rect in enumerate(r.get("famounts", [])):
+            if hit(rect, px, py) and i < len(view["amounts"]):
+                self._feed_commit(view, view["amounts"][i])
+                return
+
+    def _feed_commit(self, view, menge):
+        """Traegt ein, was der Bildschirm im Moment der Beruehrung zeigte."""
+        if self.feed_busy:
+            return
+        food = next((f for f in view["foods"] if f["selected"]), None)
+        if food is None:
+            return
+        self.feed_busy = True
+        self.feed_result = None
+        self.invalidate()
+
+        def work():
+            try:
+                status, data = self.api.feed(food["id"], menge["value"])
+                self.api_ok = status is not None
+                if status == 201 and isinstance(data, dict) and "id" in data:
+                    self.feed_id = data["id"]
+                    self.feed_result = {
+                        "name": fmt_portion(menge["value"], view["unit"], food["name"]),
+                        "meta": "eingetragen", "kind": "ok", "undoable": True}
+                else:
+                    self.feed_id = None
+                    self.feed_result = {
+                        "name": "Nicht eingetragen",
+                        "meta": "Keine Verbindung" if status is None
+                        else "Fehler %s" % status,
+                        "kind": "err", "undoable": False}
+                self.feed_result_until = time.monotonic() + FEED_CARD_SECONDS
+            finally:
+                self.feed_busy = False
+                self.touch_activity()
+                self.invalidate()
+            self._refresh_feed_async()
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _feed_undo(self):
+        """Loescht den eben angelegten Eintrag wieder."""
+        feeding_id = self.feed_id
+        karte = self.feed_result
+        if self.feed_busy or feeding_id is None or karte is None:
+            return
+        self.feed_busy = True
+        self.invalidate()
+
+        def work():
+            try:
+                status, _ = self.api.delete_feeding(feeding_id)
+                if status is None:
+                    self.api_ok = False
+                # 404: schon weg, etwa ueber die Weboberflaeche geloescht.
+                if status in (200, 404):
+                    self.feed_id = None
+                    self.feed_result = {"name": karte["name"],
+                                        "meta": "zurückgenommen",
+                                        "kind": "ok", "undoable": False}
+                else:
+                    self.feed_result = {"name": karte["name"],
+                                        "meta": "Rücknahme fehlgeschlagen",
+                                        "kind": "err", "undoable": True}
+                self.feed_result_until = time.monotonic() + FEED_CARD_SECONDS
+            finally:
+                self.feed_busy = False
+                self.touch_activity()
+                self.invalidate()
+            self._refresh_feed_async()
+
+        threading.Thread(target=work, daemon=True).start()
+
     # ---------- Leerlauf ----------
 
     def touch_activity(self):
@@ -305,6 +489,7 @@ class App:
         self.multiplier = 1
         self.last_result = None
         self.last_entry = None
+        self.feed_result = None
         self.screen = SCAN
         self.last_activity = now
         self.invalidate()
@@ -343,6 +528,7 @@ class App:
             "entries": self.log.entries, "now": time.monotonic(),
             "progress": self.progress,
             "selected_id": self.location["id"] if self.location else None,
+            "feed": self._feed_view(time.monotonic()) if self.screen == FEED else None,
         }
 
     def render(self):
@@ -355,7 +541,10 @@ class App:
         # Beruehrung ersetzen -- dann zeigt derselbe Index auf einen anderen
         # Ort oder gar keinen mehr.
         self._rendered_items = state["items"]
-        if self.screen == LOCATIONS:
+        self._rendered_feed = state["feed"]
+        if self.screen == FEED:
+            self.screens.feed(draw, state, self._rects)
+        elif self.screen == LOCATIONS:
             self.screens.locations(draw, state, self._rects)
         elif self.screen == HISTORY:
             self.screens.history(draw, state, self._rects)
@@ -410,6 +599,8 @@ class App:
                 self._open_locations()
         elif hit(r.get("hist"), px, py):
             self._open_history()
+        elif hit(r.get("feed"), px, py):
+            self._open_feed()
         elif hit(r.get("back"), px, py):
             self.screen = SCAN
         elif hit(r.get("loc"), px, py):
@@ -418,6 +609,8 @@ class App:
             self.undo(self.last_entry)
         elif hit(r.get("mult"), px, py):
             self.screen = MULT
+        elif self.screen == FEED:
+            self._feed_touch(px, py)
         elif self.screen == MULT:
             for i, rect in enumerate(r.get("mcells", [])):
                 if hit(rect, px, py):
@@ -573,6 +766,14 @@ class App:
             if sv.advance(dt):
                 moving = True
                 self.invalidate()
+        if self.screen == FEED:
+            if self.feed_busy:
+                moving = True
+            elif self.feed_result is not None and now >= self.feed_result_until:
+                self.feed_result = None
+                self.invalidate()
+            if now - self._last_feed_fetch >= FEED_REFRESH_INTERVAL:
+                self._refresh_feed_async()
         self._check_idle(now)
         return moving
 

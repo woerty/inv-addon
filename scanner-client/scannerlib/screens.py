@@ -1,4 +1,4 @@
-"""Zeichnen der drei Bildschirme.
+"""Zeichnen der Bildschirme.
 
 Alle Masse stammen aus der Spezifikation. Die Methoden zeichnen und liefern
 Trefferflaechen zurueck; was ein Treffer bedeutet, entscheidet App.
@@ -55,7 +55,8 @@ class Screens:
         h = t.HEADER_H
         pad, gap = t.s(6), t.s(5)
         ham_w = int(t.width * 0.15)          # 15 Prozent der Breite
-        seg_x0, seg_x1 = pad, t.width - pad - ham_w - gap
+        # Rechts zwei Knoepfe: Fuettern und Verlauf.
+        seg_x0, seg_x1 = pad, t.width - pad - 2 * (ham_w + gap)
         half = (seg_x1 - seg_x0) // 2
 
         draw.rectangle((0, 0, t.width, h), fill=t.BG)
@@ -75,6 +76,12 @@ class Screens:
                       label, font=t.font_md, fill=t.ON_ACCENT if on else t.FG_DIM)
             rects[key] = (x0, 0, x1, h)
 
+        fx0 = t.width - pad - 2 * ham_w - gap
+        draw.rounded_rectangle((fx0, t.s(5), fx0 + ham_w, h - t.s(5)),
+                               radius=t.RADIUS_SM, fill=t.SURFACE_ALT)
+        self._paw(draw, fx0 + ham_w // 2, h // 2, t.FG)
+        rects["feed"] = (fx0, 0, fx0 + ham_w, h)
+
         hx0 = t.width - pad - ham_w
         draw.rounded_rectangle((hx0, t.s(5), t.width - pad, h - t.s(5)),
                                radius=t.RADIUS_SM, fill=t.SURFACE_ALT)
@@ -82,6 +89,14 @@ class Screens:
         draw.text((hx0 + (ham_w - w) / 2, (h - t.font_icon.size) / 2 - t.s(1)),
                   "☰", font=t.font_icon, fill=t.FG)
         rects["hist"] = (hx0, 0, t.width - pad, h)
+
+    def _paw(self, draw, cx, cy, fill):
+        """Pfote aus fuenf Ellipsen -- die Schrift hat kein passendes Zeichen."""
+        u = self.t.scale
+        draw.ellipse((cx - 7 * u, cy - 1 * u, cx + 7 * u, cy + 9 * u), fill=fill)
+        for dx, dy in ((-9, -3), (-3.5, -8), (3.5, -8), (9, -3)):
+            draw.ellipse((cx + (dx - 3) * u, cy + (dy - 3.5) * u,
+                          cx + (dx + 3) * u, cy + (dy + 3.5) * u), fill=fill)
 
     def status_dot(self, draw, ok, in_subheader=False):
         """Verbindungsanzeige.
@@ -179,7 +194,7 @@ class Screens:
 
         self.status_dot(draw, state["api_ok"])
 
-    def _card(self, draw, state, rects, y):
+    def _card(self, draw, state, rects, y, undo_key="undo"):
         """Letzter Scan. Bleibt stehen, statt nach vier Sekunden zu verschwinden."""
         t = self.t
         res = state["result"]
@@ -244,7 +259,7 @@ class Screens:
             w = draw.textlength("Rückgängig", font=t.font_sm)
             draw.text((ux0 + (undo_w - w) / 2, y + h / 2 - t.font_sm.size / 2),
                       "Rückgängig", font=t.font_sm, fill=t.FG)
-            rects["undo"] = (ux0, y + pad, x1 - pad, y + h - pad)
+            rects[undo_key] = (ux0, y + pad, x1 - pad, y + h - pad)
 
     # ---------- Lagerort ----------
 
@@ -376,6 +391,107 @@ class Screens:
         self.listheader(draw, "Letzte Scans", state["api_ok"], rects)
 
 
+    # ---------- Fuettern ----------
+
+    def _cells(self, n, y, h):
+        """n gleich breite Felder nebeneinander, mit Rand und Abstand."""
+        t = self.t
+        gap = t.s(6)
+        w = (t.width - 2 * t.PAD - (n - 1) * gap) / float(n)
+        return [(int(t.PAD + i * (w + gap)), y, int(t.PAD + i * (w + gap) + w), y + h)
+                for i in range(n)]
+
+    def _fit(self, draw, text, max_px):
+        """Mittlere Schrift, wenn sie passt, sonst die kleine, sonst kuerzen."""
+        t = self.t
+        if draw.textlength(text, font=t.font_md) <= max_px:
+            return text, t.font_md
+        return ellipsize(draw, text, t.font_sm, max_px), t.font_sm
+
+    def _centered_in(self, draw, rect, text, font, fill, y):
+        w = draw.textlength(text, font=font)
+        draw.text((rect[0] + (rect[2] - rect[0] - w) / 2, y), text, font=font, fill=fill)
+
+    def feed(self, draw, state, rects):
+        """Oben der Stand, darunter die Futtersorte, unten die Mengen.
+
+        Der Tipp auf eine Menge ist das Eintragen. Das erste Futter ist
+        vorgewaehlt -- der uebliche Fall ist damit ein Tipp.
+        """
+        t = self.t
+        f = state["feed"]
+        self.listheader(draw, "Füttern", state["api_ok"], rects)
+        y = t.HEADER_H + t.s(6)
+
+        if not f["loaded"] or not f["foods"]:
+            if not f["loaded"]:
+                zeilen = ["Keine Verbindung"] if f["failed"] else ["Lade…"]
+            else:
+                zeilen = ["Noch kein Futter angelegt", "Weboberfläche → Katzen"]
+            for i, zeile in enumerate(zeilen):
+                _center(draw, zeile, t.font_md if i == 0 else t.font_sm, t.FG_DIM,
+                        y + t.s(50) + i * t.s(24), t.width)
+            return
+
+        # --- Stand ---
+        h = t.s(54)
+        x0, x1 = t.PAD, t.width - t.PAD
+        draw.rounded_rectangle((x0, y, x1, y + h), radius=t.RADIUS,
+                               outline=t.LINE, width=1)
+        innen = x1 - x0 - t.s(16)
+        draw.text((x0 + t.s(8), y + t.s(7)),
+                  ellipsize(draw, f["last_line"], t.font_md, innen),
+                  font=t.font_md, fill=t.FG)
+        draw.text((x0 + t.s(8), y + t.s(7) + t.font_md.size + t.s(6)),
+                  ellipsize(draw, f["today_line"], t.font_sm, innen),
+                  font=t.font_sm, fill=t.FG_DIM)
+        y += h + t.s(6)
+
+        # --- Futter ---
+        h = t.s(42)
+        zellen = self._cells(len(f["foods"]), y, h)
+        for rect, food in zip(zellen, f["foods"]):
+            an = food["selected"]
+            draw.rounded_rectangle(rect, radius=t.RADIUS,
+                                   fill=t.SELECTED if an else t.SURFACE,
+                                   outline=t.ACCENT if an else t.LINE, width=2)
+            text, font = self._fit(draw, food["name"], rect[2] - rect[0] - t.s(8))
+            self._centered_in(draw, rect, text, font, t.ACCENT if an else t.FG_DIM,
+                              rect[1] + (h - font.size) / 2 - t.s(1))
+        rects["ffoods"] = zellen
+        y += h + t.s(6)
+
+        # --- Ergebnis oder Mengen ---
+        h = t.s(64)
+        if f["busy"]:
+            draw.rounded_rectangle((t.PAD, y, t.width - t.PAD, y + h), radius=t.RADIUS,
+                                   fill=t.SURFACE, outline=t.LINE, width=1)
+            _center(draw, "wird eingetragen…", t.font_md, t.FG_DIM,
+                    y + (h - t.font_md.size) / 2, t.width)
+            return
+        if f["result"] is not None:
+            self._card(draw, {"result": f["result"], "card_bg": None}, rects, y,
+                       undo_key="feed_undo")
+            # Ein Tipp auf die Karte raeumt sie weg und bringt die Mengen zurueck.
+            rechts = rects["feed_undo"][0] if "feed_undo" in rects else t.width - t.PAD
+            rects["feed_dismiss"] = (t.PAD, y, rechts, y + h)
+            return
+
+        zellen = self._cells(len(f["amounts"]), y, h)
+        for rect, menge in zip(zellen, f["amounts"]):
+            draw.rounded_rectangle(rect, radius=t.RADIUS, fill=t.IN)
+            innen = rect[2] - rect[0] - t.s(8)
+            if not f["unit"]:
+                self._centered_in(draw, rect, menge["label"], t.font_xl, t.ON_ACCENT,
+                                  rect[1] + (h - t.font_xl.size) / 2 - t.s(2))
+                continue
+            self._centered_in(draw, rect, menge["label"], t.font_xl, t.ON_ACCENT,
+                              rect[1] + t.s(4))
+            self._centered_in(draw, rect, ellipsize(draw, f["unit"], t.font_sm, innen),
+                              t.font_sm, t.ON_ACCENT,
+                              rect[1] + t.s(4) + t.font_xl.size + t.s(3))
+        rects["famounts"] = zellen
+
     # ---------- Mengenauswahl ----------
 
     def multiplier_sheet(self, draw, rects):
@@ -416,3 +532,31 @@ def _ago(seconds):
     if minutes < 60:
         return "vor %d min" % minutes
     return "vor %d h" % (minutes // 60)
+
+
+def ago_long(seconds):
+    """Wie _ago, aber fuer Abstaende ueber Tage -- eine Katze, die laenger
+    nichts bekam, soll nicht als "vor 50 h" dastehen."""
+    if seconds < 48 * 3600:
+        return _ago(seconds)
+    return "vor %d Tagen" % int(seconds // 86400)
+
+
+_BRUECHE = {0.25: "\u00bc", 0.5: "\u00bd", 0.75: "\u00be"}
+
+
+def fmt_amount(x):
+    """2 -> "2", 0.5 -> "½", 1.5 -> "1½", 0.3 -> "0,3"."""
+    x = float(x)
+    ganz = int(x)
+    rest = round(x - ganz, 3)
+    if rest == 0:
+        return str(ganz)
+    if rest in _BRUECHE:
+        return (str(ganz) if ganz else "") + _BRUECHE[rest]
+    return ("%.2f" % x).rstrip("0").rstrip(".").replace(".", ",")
+
+
+def fmt_portion(amount, unit, food):
+    """"1 Beutel Nass", "40 g Trocken", ohne Einheit "2 Nass"."""
+    return " ".join(x for x in (fmt_amount(amount), unit, food) if x)

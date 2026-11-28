@@ -4,6 +4,9 @@ import type {
   Recipe,
   ChatMessage,
   Person,
+  CatFood,
+  CatFeeding,
+  CatsStatus,
   PicnicStatus,
   PicnicLoginStartStatus,
   PicnicLoginChannel,
@@ -174,6 +177,29 @@ export const updatePerson = (id: number, data: { name?: string; preferences?: st
 
 export const deletePerson = (id: number) =>
   request<{ message: string }>(`/persons/${id}`, { method: "DELETE" });
+
+// Cats
+export const getCatsStatus = () => request<CatsStatus>("/cats/status");
+
+export const getCatFeedings = (limit = 100) =>
+  request<CatFeeding[]>(`/cats/feedings?limit=${limit}`);
+
+export const createCatFeeding = (data: { food_id: number; amount: number; fed_at?: string }) =>
+  request<CatFeeding>("/cats/feedings", { method: "POST", body: JSON.stringify(data) });
+
+export const deleteCatFeeding = (id: number) =>
+  request<{ message: string }>(`/cats/feedings/${id}`, { method: "DELETE" });
+
+type CatFoodInput = Omit<CatFood, "id">;
+
+export const createCatFood = (data: CatFoodInput) =>
+  request<CatFood>("/cats/foods", { method: "POST", body: JSON.stringify(data) });
+
+export const updateCatFood = (id: number, data: CatFoodInput) =>
+  request<CatFood>(`/cats/foods/${id}`, { method: "PUT", body: JSON.stringify(data) });
+
+export const deleteCatFood = (id: number) =>
+  request<{ message: string }>(`/cats/foods/${id}`, { method: "DELETE" });
 
 // Assistant
 export const getRecipeSuggestions = (personIds?: number[]) => {

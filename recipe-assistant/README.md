@@ -114,6 +114,11 @@ sqlite3 /data/inventory.db < /data/backup.sql
 - Stelle Fragen zur Rezept-Zubereitung oder Ernährung
 - Der Assistent kann direkt auf deine Zutaten zugreifen
 
+4️⃣ **Katzen füttern eintragen**
+- Menüpunkt „Katzen“: Futtersorte und Menge antippen, fertig
+- Dieselbe Eingabe gibt es am Scanner-Terminal hinter dem Pfoten-Knopf
+- Sorten, Einheiten und die angebotenen Mengen stellst du unten auf der Seite ein
+
 ---
 
 ## 🔧 Fehlerbehebung

@@ -19,6 +19,7 @@ import QrCodeScannerIcon from "@mui/icons-material/QrCodeScanner";
 import RestaurantIcon from "@mui/icons-material/Restaurant";
 import ChatIcon from "@mui/icons-material/Chat";
 import PeopleIcon from "@mui/icons-material/People";
+import PetsIcon from "@mui/icons-material/Pets";
 import StorefrontIcon from "@mui/icons-material/Storefront";
 import LoginIcon from "@mui/icons-material/Login";
 import { useNavigate, useLocation } from "react-router-dom";
@@ -32,6 +33,7 @@ const NAV_ITEMS = [
   { path: "/recipes", label: "Rezepte", icon: <RestaurantIcon /> },
   { path: "/chat", label: "Chat", icon: <ChatIcon /> },
   { path: "/persons", label: "Personen", icon: <PeopleIcon /> },
+  { path: "/cats", label: "Katzen", icon: <PetsIcon /> },
 ];
 
 const Navbar = () => {

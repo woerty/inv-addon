@@ -37,6 +37,45 @@ class FakeAPI:
                       "created": self.deleted_on_scan_out})
 
 
+CAT_STATUS = {
+    "foods": [{"id": 1, "name": "Nass", "unit": "Beutel", "amounts": [0.5, 1, 2]},
+              {"id": 2, "name": "Trocken", "unit": "g", "amounts": [10, 20, 30, 50]},
+              {"id": 3, "name": "Leckerli", "unit": "Stück", "amounts": [1, 2, 3, 5]}],
+    "last": {"id": 7, "food": "Nass", "amount": 1, "unit": "Beutel",
+             "seconds_ago": 7200},
+    "today": [{"food": "Nass", "unit": "Beutel", "amount": 1.5, "count": 2},
+              {"food": "Trocken", "unit": "g", "amount": 40, "count": 2}],
+}
+
+
+class FakeCatAPI(FakeAPI):
+    """Die Katzen-Endpunkte. feed_status=None spielt die tote Leitung."""
+
+    def __init__(self, status=CAT_STATUS, feed_status=201, delete_status=200):
+        super().__init__()
+        self.status = status
+        self.feed_status = feed_status
+        self.delete_status = delete_status
+        self.fed = []
+        self.deleted = []
+        self._next = 100
+
+    def get_cat_status(self):
+        return self.status
+
+    def feed(self, food_id, amount):
+        if self.feed_status != 201:
+            return (self.feed_status, None)
+        self.fed.append((food_id, amount))
+        self._next += 1
+        return (201, {"id": self._next - 1})
+
+    def delete_feeding(self, feeding_id):
+        if self.delete_status == 200:
+            self.deleted.append(feeding_id)
+        return (self.delete_status, None)
+
+
 class FakeDisplay:
     width, height = 640, 480
 

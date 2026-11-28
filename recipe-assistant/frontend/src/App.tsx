@@ -13,6 +13,7 @@ const ScanPage = lazy(() => import("./pages/ScanPage"));
 const RecipesPage = lazy(() => import("./pages/RecipesPage"));
 const ChatPage = lazy(() => import("./pages/ChatPage"));
 const PersonsPage = lazy(() => import("./pages/PersonsPage"));
+const CatsPage = lazy(() => import("./pages/CatsPage"));
 const PicnicLoginPage = lazy(() => import("./pages/PicnicLoginPage"));
 const PicnicStorePage = lazy(() => import("./pages/PicnicStorePage"));
 
@@ -44,6 +45,7 @@ const App = () => {
               <Route path="/recipes" element={<RecipesPage />} />
               <Route path="/chat" element={<ChatPage />} />
               <Route path="/persons" element={<PersonsPage />} />
+              <Route path="/cats" element={<CatsPage />} />
               <Route path="/picnic-login" element={<PicnicLoginPage />} />
               <Route path="/picnic" element={<PicnicStorePage />} />
               <Route path="*" element={<Navigate to="/" replace />} />

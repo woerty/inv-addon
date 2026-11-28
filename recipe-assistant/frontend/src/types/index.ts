@@ -36,6 +36,37 @@ export interface Person {
   preferences: string;
 }
 
+// --- Cats ---
+
+export interface CatFood {
+  id: number;
+  name: string;
+  unit: string;
+  amounts: number[]; // offered as buttons, on the terminal and here
+}
+
+export interface CatFeeding {
+  id: number;
+  food: string;
+  amount: number;
+  unit: string;
+  fed_at: string; // UTC, ISO 8601 with offset
+  seconds_ago: number;
+}
+
+export interface CatFoodTotal {
+  food: string;
+  unit: string;
+  amount: number;
+  count: number;
+}
+
+export interface CatsStatus {
+  foods: CatFood[];
+  last: CatFeeding | null;
+  today: CatFoodTotal[];
+}
+
 // --- Picnic ---
 
 export interface PicnicStatus {
