@@ -29,6 +29,7 @@ from sqlalchemy.orm import selectinload
 
 from app.config import Settings
 from app.database import async_session
+from app.models.cat import CatFeeding
 from app.models.inventory import InventoryItem
 from app.models.log import InventoryLog
 from app.models.tracked_product import TrackedProduct
@@ -211,6 +212,34 @@ async def build_history(db: AsyncSession, *, now: datetime | None = None) -> lis
     return history
 
 
+CAT_FEED_DAYS = 14
+
+
+def _cat_feed_since() -> datetime:
+    """Start of the window ass3 mirrors (``fed_at`` is naive UTC)."""
+    return datetime.now(UTC).replace(tzinfo=None) - timedelta(days=CAT_FEED_DAYS)
+
+
+async def build_cat_feedings(db: AsyncSession) -> list[dict[str, Any]]:
+    """Every feeding of the last 14 days, oldest first. ass3 takes the window
+    as complete: what is missing here (undone at the terminal) goes there too."""
+    rows = (
+        await db.execute(
+            select(CatFeeding).where(CatFeeding.fed_at >= _cat_feed_since()).order_by(CatFeeding.fed_at, CatFeeding.id)
+        )
+    ).scalars().all()
+    return [
+        {
+            "id": f.id,
+            "food": f.food,
+            "amount": f.amount,
+            "unit": f.unit,
+            "fed_at": f.fed_at.replace(tzinfo=UTC).isoformat(timespec="seconds"),
+        }
+        for f in rows
+    ]
+
+
 async def build_snapshot(db: AsyncSession) -> dict[str, Any]:
     """Inventory, restock rules and recent history; cart and orders are
     added by the caller."""
@@ -254,6 +283,7 @@ async def build_snapshot(db: AsyncSession) -> dict[str, Any]:
             for r in rules
         ],
         "history": await build_history(db),
+        "cat_feedings": await build_cat_feedings(db),
     }
 
 
@@ -604,7 +634,8 @@ class Ass3Link:
             self._snapshot_failures.succeeded()
 
     async def _fingerprint(self) -> tuple[Any, ...]:
-        """Changes whenever the inventory or the rules do; one query."""
+        """Changes whenever the inventory, the rules or the cat feedings do; one query."""
+        since = _cat_feed_since()
         async with self._sessions() as db:
             row = (
                 await db.execute(
@@ -614,6 +645,9 @@ class Ass3Link:
                         func.sum(InventoryItem.quantity),
                         select(func.count()).select_from(TrackedProduct).scalar_subquery(),
                         select(func.max(TrackedProduct.updated_at)).scalar_subquery(),
+                        # Feedings: a new one raises count and id, an undone one lowers the count.
+                        select(func.count()).select_from(CatFeeding).where(CatFeeding.fed_at >= since).scalar_subquery(),
+                        select(func.max(CatFeeding.id)).scalar_subquery(),
                     )
                 )
             ).one()

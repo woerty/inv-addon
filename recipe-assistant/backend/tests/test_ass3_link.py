@@ -353,7 +353,7 @@ async def test_snapshot_payload_shape():
 
         snapshot = await build_snapshot(db)
 
-    assert set(snapshot) == {"at", "inventory", "rules", "history"}
+    assert set(snapshot) == {"at", "inventory", "rules", "history", "cat_feedings"}
     assert datetime.fromisoformat(snapshot["at"]).tzinfo is not None
     assert snapshot["inventory"] == [
         {
@@ -412,7 +412,7 @@ async def test_refresh_pushes_cart_and_orders(link, stub, fake_picnic):
 
     assert result == {"id": "c1", "ok": True, "data": {}}
     [snapshot] = stub.snapshots
-    assert set(snapshot) == {"at", "inventory", "rules", "history", "cart", "orders"}
+    assert set(snapshot) == {"at", "inventory", "rules", "history", "cat_feedings", "cart", "orders"}
     assert snapshot["cart"] == {"items": [], "total_cents": 0, "slot": None}
     assert snapshot["orders"] == [
         {
@@ -431,7 +431,7 @@ async def test_snapshot_leaves_picnic_out_when_not_logged_in(link, stub, fake_pi
 
     fake_picnic.get_cart = reauth
     await link.push_snapshot(picnic=True)
-    assert set(stub.snapshots[0]) == {"at", "inventory", "rules", "history"}
+    assert set(stub.snapshots[0]) == {"at", "inventory", "rules", "history", "cat_feedings"}
 
 
 async def test_fingerprint_changes_with_inventory(link):
@@ -536,8 +536,8 @@ async def test_run_pushes_at_startup_and_survives_failures(monkeypatch):
         with pytest.raises(asyncio.CancelledError):
             await task
 
-    assert set(snapshots[0]) == {"at", "inventory", "rules", "history", "cart", "orders"}
-    assert set(snapshots[-1]) == {"at", "inventory", "rules", "history"}
+    assert set(snapshots[0]) == {"at", "inventory", "rules", "history", "cat_feedings", "cart", "orders"}
+    assert set(snapshots[-1]) == {"at", "inventory", "rules", "history", "cat_feedings"}
     # Poll: 5 s, then doubled to 10 s; push: 5 s once.
     assert sorted(w for w in waits if w in (5, 10, 20)) == [5, 5, 10]
     assert link._http.is_closed
@@ -720,3 +720,46 @@ async def test_history_converts_postgres_local_time():
     assert [h["barcode"] for h in history] == ["b1", "old47"]
     at = datetime.fromisoformat(history[0]["at"])
     assert abs(at - datetime.now(UTC)) < timedelta(seconds=10), (zone, stored, at)
+
+
+# ── Cat feedings ──
+
+
+async def _feed(amount: float, ago: timedelta) -> int:
+    from app.models.cat import CatFeeding
+
+    async with TestingSessionLocal() as db:
+        row = CatFeeding(food="Nass", amount=amount, unit="Beutel",
+                         fed_at=datetime.now(UTC).replace(tzinfo=None) - ago)
+        db.add(row)
+        await db.commit()
+        return row.id
+
+
+async def test_snapshot_carries_the_feedings_of_the_last_14_days():
+    await _feed(2, timedelta(days=15))
+    recent = await _feed(0.5, timedelta(hours=3))
+    async with TestingSessionLocal() as db:
+        feedings = (await build_snapshot(db))["cat_feedings"]
+    assert [(f["id"], f["food"], f["amount"], f["unit"]) for f in feedings] == [(recent, "Nass", 0.5, "Beutel")]
+    assert datetime.fromisoformat(feedings[0]["fed_at"]).utcoffset() == timedelta(0)
+
+
+async def test_snapshot_has_an_empty_feeding_list_without_feedings():
+    async with TestingSessionLocal() as db:
+        assert (await build_snapshot(db))["cat_feedings"] == []
+
+
+async def test_fingerprint_changes_when_a_feeding_is_added_or_undone(link):
+    from app.models.cat import CatFeeding
+
+    empty = await link._fingerprint()
+    first = await _feed(1, timedelta(minutes=5))
+    second = await _feed(1, timedelta(minutes=1))
+    both = await link._fingerprint()
+    assert both != empty
+    async with TestingSessionLocal() as db:
+        await db.delete(await db.get(CatFeeding, first))
+        await db.commit()
+    assert await link._fingerprint() != both
+    assert second
