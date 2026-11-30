@@ -353,7 +353,7 @@ async def test_snapshot_payload_shape():
 
         snapshot = await build_snapshot(db)
 
-    assert set(snapshot) == {"at", "inventory", "rules", "history", "cat_feedings"}
+    assert set(snapshot) == {"at", "inventory", "rules", "history", "cat_feedings", "cat_foods"}
     assert datetime.fromisoformat(snapshot["at"]).tzinfo is not None
     assert snapshot["inventory"] == [
         {
@@ -412,7 +412,7 @@ async def test_refresh_pushes_cart_and_orders(link, stub, fake_picnic):
 
     assert result == {"id": "c1", "ok": True, "data": {}}
     [snapshot] = stub.snapshots
-    assert set(snapshot) == {"at", "inventory", "rules", "history", "cat_feedings", "cart", "orders"}
+    assert set(snapshot) == {"at", "inventory", "rules", "history", "cat_feedings", "cat_foods", "cart", "orders"}
     assert snapshot["cart"] == {"items": [], "total_cents": 0, "slot": None}
     assert snapshot["orders"] == [
         {
@@ -431,7 +431,7 @@ async def test_snapshot_leaves_picnic_out_when_not_logged_in(link, stub, fake_pi
 
     fake_picnic.get_cart = reauth
     await link.push_snapshot(picnic=True)
-    assert set(stub.snapshots[0]) == {"at", "inventory", "rules", "history", "cat_feedings"}
+    assert set(stub.snapshots[0]) == {"at", "inventory", "rules", "history", "cat_feedings", "cat_foods"}
 
 
 async def test_fingerprint_changes_with_inventory(link):
@@ -536,8 +536,8 @@ async def test_run_pushes_at_startup_and_survives_failures(monkeypatch):
         with pytest.raises(asyncio.CancelledError):
             await task
 
-    assert set(snapshots[0]) == {"at", "inventory", "rules", "history", "cat_feedings", "cart", "orders"}
-    assert set(snapshots[-1]) == {"at", "inventory", "rules", "history", "cat_feedings"}
+    assert set(snapshots[0]) == {"at", "inventory", "rules", "history", "cat_feedings", "cat_foods", "cart", "orders"}
+    assert set(snapshots[-1]) == {"at", "inventory", "rules", "history", "cat_feedings", "cat_foods"}
     # Poll: 5 s, then doubled to 10 s; push: 5 s once.
     assert sorted(w for w in waits if w in (5, 10, 20)) == [5, 5, 10]
     assert link._http.is_closed
@@ -763,3 +763,90 @@ async def test_fingerprint_changes_when_a_feeding_is_added_or_undone(link):
         await db.commit()
     assert await link._fingerprint() != both
     assert second
+
+
+# ── Feeding from ass3 ──
+
+
+async def _food(name: str = "Nass", unit: str = "Beutel", amounts: str = "[0.5, 1]") -> int:
+    from app.models.cat import CatFood
+
+    async with TestingSessionLocal() as db:
+        row = CatFood(name=name, unit=unit, amounts=amounts)
+        db.add(row)
+        await db.commit()
+        return row.id
+
+
+async def _feedings() -> list:
+    from app.models.cat import CatFeeding
+
+    async with TestingSessionLocal() as db:
+        return list((await db.execute(select(CatFeeding).order_by(CatFeeding.id))).scalars().all())
+
+
+async def test_snapshot_carries_the_foods_with_their_buttons():
+    food = await _food()
+    async with TestingSessionLocal() as db:
+        assert (await build_snapshot(db))["cat_foods"] == [
+            {"id": food, "name": "Nass", "unit": "Beutel", "amounts": [0.5, 1.0]}
+        ]
+
+
+async def test_cat_feed_writes_the_log_like_the_terminal(link):
+    food = await _food()
+    result = await link.execute(_cmd("cat_feed", {"food_id": food, "amount": 0.5}))
+    assert result["ok"], result
+    rows = await _feedings()
+    assert [(r.food, r.amount, r.unit) for r in rows] == [("Nass", 0.5, "Beutel")]
+    assert result["data"]["id"] == rows[0].id
+    assert result["data"]["food"] == "Nass"
+    assert abs(datetime.fromisoformat(result["data"]["fed_at"]) - datetime.now(UTC)) < timedelta(seconds=10)
+
+
+async def test_cat_feed_can_be_backdated_but_not_into_the_future(link):
+    food = await _food()
+    at = datetime.now(UTC) - timedelta(hours=3)
+    result = await link.execute(_cmd("cat_feed", {"food_id": food, "amount": 1, "fed_at": at.isoformat()}))
+    assert result["ok"], result
+    assert abs((await _feedings())[0].fed_at - at.replace(tzinfo=None)) < timedelta(seconds=1)
+    late = (datetime.now(UTC) + timedelta(hours=1)).isoformat()
+    result = await link.execute(_cmd("cat_feed", {"food_id": food, "amount": 1, "fed_at": late}))
+    assert (result["ok"], result["error"]) == (False, "in_future")
+    result = await link.execute(_cmd("cat_feed", {"food_id": food, "amount": 1, "fed_at": "gestern"}))
+    assert (result["ok"], result["error"]) == (False, "bad_args")
+    assert len(await _feedings()) == 1
+
+
+async def test_cat_feed_of_an_unknown_food_or_amount(link):
+    food = await _food()
+    assert (await link.execute(_cmd("cat_feed", {"food_id": food + 1, "amount": 1})))["error"] == "not_found"
+    assert (await link.execute(_cmd("cat_feed", {"food_id": food, "amount": 0})))["error"] == "bad_args"
+    assert await _feedings() == []
+
+
+async def test_cat_unfeed_takes_the_line_back(link):
+    kept = await _feed(1, timedelta(hours=2))
+    gone = await _feed(1, timedelta(minutes=2))
+    assert await link.execute(_cmd("cat_unfeed", {"id": gone})) == {"id": "c1", "ok": True, "data": {"id": gone}}
+    assert [r.id for r in await _feedings()] == [kept]
+    assert (await link.execute(_cmd("cat_unfeed", {"id": gone})))["error"] == "not_found"
+
+
+async def test_a_feeding_from_ass3_is_pushed_right_away(link, stub):
+    food = await _food()
+    stub.commands = [_cmd("cat_feed", {"food_id": food, "amount": 1})]
+    await link.poll_once()
+    assert [f["food"] for f in stub.snapshots[-1]["cat_feedings"]] == ["Nass"]
+    assert "cart" not in stub.snapshots[-1]
+
+
+async def test_fingerprint_changes_when_a_food_is_changed(link):
+    from app.models.cat import CatFood
+
+    food = await _food()
+    before = await link._fingerprint()
+    async with TestingSessionLocal() as db:
+        (await db.get(CatFood, food)).amounts = "[1, 2]"
+        await db.commit()
+    assert await link._fingerprint() != before

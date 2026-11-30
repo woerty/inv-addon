@@ -59,7 +59,9 @@ Zum Stand gehört auch der Verlauf der letzten 48 Stunden (Ein-/Austragen,
 Änderungen, Nachbestellungen, mit Name und Menge vorher/nachher), damit ass3
 z. B. gerade am Scanner Ausgetragenes noch findet.
 Ebenfalls dabei sind die Katzen-Fütterungen der letzten 14 Tage, für das
-Katzen-Board in ass3.
+Katzen-Board in ass3. Von dort lässt sich auch füttern und eine Fütterung
+zurücknehmen (Befehle `cat_feed`, `cat_unfeed`); die Sorten mit ihren
+Mengen-Knöpfen gehen dafür im Stand mit.
 
 Ausgeführt werden nur diese fünf Befehle:
 

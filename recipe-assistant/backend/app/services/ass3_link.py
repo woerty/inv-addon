@@ -12,6 +12,7 @@ Spec: ass3 repo, docs/superpowers/specs/2026-10-05-inventory-link-design.md.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import re
 import time
@@ -29,10 +30,11 @@ from sqlalchemy.orm import selectinload
 
 from app.config import Settings
 from app.database import async_session
-from app.models.cat import CatFeeding
+from app.models.cat import CatFeeding, CatFood
 from app.models.inventory import InventoryItem
 from app.models.log import InventoryLog
 from app.models.tracked_product import TrackedProduct
+from app.services.cat_log import FeedingInFuture, record_feeding
 from app.services.inventory_ops import scan_out_one
 from app.services.picnic.cart import cart_from_raw, selected_slot_window
 from app.services.picnic.catalog import image_urls_by_ean, picnic_image_url, search_products
@@ -107,6 +109,17 @@ class SearchArgs(_Args):
 
 class RefreshArgs(_Args):
     pass
+
+
+class CatFeedArgs(_Args):
+    food_id: int
+    amount: Annotated[float, Field(gt=0, le=100000)]
+    # With offset; omitted = now.
+    fed_at: Annotated[str, StringConstraints(max_length=40)] | None = None
+
+
+class CatUnfeedArgs(_Args):
+    id: int
 
 
 class CommandError(Exception):
@@ -228,16 +241,31 @@ async def build_cat_feedings(db: AsyncSession) -> list[dict[str, Any]]:
             select(CatFeeding).where(CatFeeding.fed_at >= _cat_feed_since()).order_by(CatFeeding.fed_at, CatFeeding.id)
         )
     ).scalars().all()
-    return [
-        {
-            "id": f.id,
-            "food": f.food,
-            "amount": f.amount,
-            "unit": f.unit,
-            "fed_at": f.fed_at.replace(tzinfo=UTC).isoformat(timespec="seconds"),
-        }
-        for f in rows
-    ]
+    return [_feeding_row(f) for f in rows]
+
+
+def _feeding_row(f: CatFeeding) -> dict[str, Any]:
+    return {
+        "id": f.id,
+        "food": f.food,
+        "amount": f.amount,
+        "unit": f.unit,
+        "fed_at": f.fed_at.replace(tzinfo=UTC).isoformat(timespec="seconds"),
+    }
+
+
+def _amounts(food: CatFood) -> list[float]:
+    try:
+        return [float(a) for a in json.loads(food.amounts)]
+    except (ValueError, TypeError):
+        return [1.0]
+
+
+async def build_cat_foods(db: AsyncSession) -> list[dict[str, Any]]:
+    """The foods with their unit and the amounts offered as buttons, so ass3
+    can offer the same ones."""
+    foods = (await db.execute(select(CatFood).order_by(CatFood.id))).scalars().all()
+    return [{"id": f.id, "name": f.name, "unit": f.unit, "amounts": _amounts(f)} for f in foods]
 
 
 async def build_snapshot(db: AsyncSession) -> dict[str, Any]:
@@ -284,6 +312,7 @@ async def build_snapshot(db: AsyncSession) -> dict[str, Any]:
         ],
         "history": await build_history(db),
         "cat_feedings": await build_cat_feedings(db),
+        "cat_foods": await build_cat_foods(db),
     }
 
 
@@ -398,6 +427,8 @@ class Ass3Link:
             "cart_remove": (CartArgs, partial(self._cart, add=False)),
             "picnic_search": (SearchArgs, self._search),
             "refresh": (RefreshArgs, self._refresh),
+            "cat_feed": (CatFeedArgs, self._cat_feed),
+            "cat_unfeed": (CatUnfeedArgs, self._cat_unfeed),
         }
 
     async def aclose(self) -> None:
@@ -441,7 +472,7 @@ class Ass3Link:
             "GET", "/commands", params={"wait": POLL_WAIT_S}, timeout=POLL_TIMEOUT_S
         )
         commands = response.json().get("commands") or []
-        cart_changed = False
+        cart_changed = fed = False
         for command in commands:
             result = await self.execute(command)
             if result is None:
@@ -449,8 +480,10 @@ class Ass3Link:
             await self._request("POST", "/results", json=result)
             if result["ok"] and command.get("action") in ("cart_add", "cart_remove"):
                 cart_changed = True
-        if cart_changed:
-            await self._push_quietly(picnic=True)
+            if result["ok"] and command.get("action") in ("cat_feed", "cat_unfeed"):
+                fed = True
+        if cart_changed or fed:
+            await self._push_quietly(picnic=cart_changed)
         return len(commands)
 
     async def execute(self, command: Any) -> dict[str, Any] | None:
@@ -515,6 +548,35 @@ class Ass3Link:
                 removed += 1
                 quantity = result.remaining_quantity
         return {"barcode": args.barcode, "name": name, "quantity": quantity, "removed": removed}
+
+    async def _cat_feed(self, args: CatFeedArgs) -> dict[str, Any]:
+        """One line in the feeding log, as the terminal writes it."""
+        fed_at = None
+        if args.fed_at is not None:
+            try:
+                fed_at = datetime.fromisoformat(args.fed_at)
+            except ValueError:
+                raise CommandError("bad_args") from None
+            if fed_at.tzinfo is None:
+                raise CommandError("bad_args")
+        async with self._sessions() as db:
+            food = await db.get(CatFood, args.food_id)
+            if food is None:
+                raise CommandError("not_found")
+            try:
+                feeding = await record_feeding(db, food, args.amount, fed_at)
+            except FeedingInFuture:
+                raise CommandError("in_future") from None
+            return _feeding_row(feeding)
+
+    async def _cat_unfeed(self, args: CatUnfeedArgs) -> dict[str, Any]:
+        async with self._sessions() as db:
+            feeding = await db.get(CatFeeding, args.id)
+            if feeding is None:
+                raise CommandError("not_found")
+            await db.delete(feeding)
+            await db.commit()
+        return {"id": args.id}
 
     def _take_picnic_slot(self) -> None:
         """Admit one Picnic command, or refuse it (not configured, too many)."""
@@ -634,7 +696,7 @@ class Ass3Link:
             self._snapshot_failures.succeeded()
 
     async def _fingerprint(self) -> tuple[Any, ...]:
-        """Changes whenever the inventory, the rules or the cat feedings do; one query."""
+        """Changes whenever the inventory, the rules, the cat feedings or the cat foods do."""
         since = _cat_feed_since()
         async with self._sessions() as db:
             row = (
@@ -651,7 +713,8 @@ class Ass3Link:
                     )
                 )
             ).one()
-        return tuple(row)
+            foods = (await db.execute(select(CatFood.id, CatFood.name, CatFood.unit, CatFood.amounts).order_by(CatFood.id))).all()
+        return (*row, tuple(tuple(f) for f in foods))
 
     async def _snapshot_loop(self) -> None:
         last_fingerprint: tuple[Any, ...] | None = None

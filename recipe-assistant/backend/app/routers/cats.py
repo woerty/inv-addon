@@ -7,7 +7,7 @@ in one call.
 from __future__ import annotations
 
 import json
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -16,6 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import get_db
 from app.models.cat import CatFeeding, CatFood
+from app.services.cat_log import FeedingInFuture, record_feeding
 from app.schemas.cat import (
     FeedingCreate,
     FeedingResponse,
@@ -124,18 +125,10 @@ async def create_feeding(req: FeedingCreate, db: AsyncSession = Depends(get_db))
         raise HTTPException(status_code=404, detail="Futter nicht gefunden")
 
     now = _utcnow()
-    fed_at = now
-    if req.fed_at is not None:
-        fed_at = req.fed_at
-        if fed_at.tzinfo is not None:
-            fed_at = fed_at.astimezone(timezone.utc).replace(tzinfo=None)
-        if fed_at > now + timedelta(minutes=5):
-            raise HTTPException(status_code=422, detail="Zeitpunkt liegt in der Zukunft")
-
-    feeding = CatFeeding(food=food.name, amount=req.amount, unit=food.unit, fed_at=fed_at)
-    db.add(feeding)
-    await db.commit()
-    await db.refresh(feeding)
+    try:
+        feeding = await record_feeding(db, food, req.amount, req.fed_at, now=now)
+    except FeedingInFuture:
+        raise HTTPException(status_code=422, detail="Zeitpunkt liegt in der Zukunft") from None
     return _feeding_response(feeding, now)
 
 
