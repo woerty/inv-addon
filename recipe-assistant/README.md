@@ -123,6 +123,13 @@ sqlite3 /data/inventory.db < /data/backup.sql
 - Dieselbe Eingabe gibt es am Scanner-Terminal hinter dem Pfoten-Knopf
 - Sorten, Einheiten und die angebotenen Mengen stellst du unten auf der Seite ein
 
+5️⃣ **Woche planen und dafür einkaufen**
+- Menüpunkt „Wochenplan“: Gerichte aus der Liste rechts in die Woche ziehen (Frühstück, Mittag, Abend), verschieben per Ziehen, kopieren mit gedrückter Strg-Taste. Auf dem Handy lange drücken, dann ziehen
+- Jeder Eintrag weiß, wer mitisst; die Personen-Chips oben zeigen die Woche einer einzelnen Person
+- Bei einem Gericht bekommt jede Zutat ein Picnic-Produkt und die Packungen, die ein Gericht davon verbraucht (auch 0,5), oder gilt als Grundzutat, die nie gekauft wird
+- „Einkauf“ rechnet für einen Zeitraum den Bedarf gegen Vorrat, Picnic-Korb und offene Bestellungen und legt die Auswahl in den Korb. Bestellt wird damit nichts – das passiert wie gewohnt auf der Picnic-Seite
+- „Mit KI planen“: Wunsch eintippen, Claude legt Vorschläge gestrichelt in den Plan; einzeln oder gesammelt übernehmen oder verwerfen. Braucht den Anthropic-API-Schlüssel aus der Konfiguration
+
 ---
 
 ## 🔧 Fehlerbehebung

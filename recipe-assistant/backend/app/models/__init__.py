@@ -2,6 +2,7 @@ from app.models.inventory import InventoryItem, StorageLocation
 from app.models.cat import CatFeeding, CatFood
 from app.models.chat import ChatMessage
 from app.models.log import InventoryLog
+from app.models.meal_plan import Dish, DishIngredient, MealPlanEntry
 from app.models.person import Person
 from app.models.picnic import (
     PicnicDeliveryImport,
@@ -16,6 +17,9 @@ __all__ = [
     "ChatMessage",
     "CatFood",
     "CatFeeding",
+    "Dish",
+    "DishIngredient",
+    "MealPlanEntry",
     "InventoryLog",
     "Person",
     "PicnicProduct",

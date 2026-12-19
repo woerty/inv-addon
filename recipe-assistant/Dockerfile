@@ -39,7 +39,7 @@ RUN pip install --no-cache-dir \
     "pydantic>=2.10.0" \
     "pydantic-settings>=2.7.0" \
     "httpx>=0.28.0" \
-    "anthropic>=0.43.0" \
+    "anthropic>=2.14,<3" \
     "openai>=1.60.0" \
     "python-multipart>=0.0.18" \
     "python-picnic-api2>=2.0.1,<3" \

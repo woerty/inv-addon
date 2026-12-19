@@ -7,6 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.database import get_db
 from app.models.person import Person
 from app.schemas.person import PersonCreate, PersonResponse, PersonUpdate
+from app.services.meal_plan import remove_person_from_plan
 
 router = APIRouter()
 
@@ -54,6 +55,7 @@ async def delete_person(person_id: int, db: AsyncSession = Depends(get_db)):
     if not person:
         raise HTTPException(status_code=404, detail="Person nicht gefunden")
 
+    await remove_person_from_plan(db, person.id)
     await db.delete(person)
     await db.commit()
     return {"message": f'Person "{person.name}" gelöscht.'}

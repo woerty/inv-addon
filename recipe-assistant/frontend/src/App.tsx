@@ -11,6 +11,7 @@ import InventoryPage from "./pages/InventoryPage";
 const DashboardPage = lazy(() => import("./pages/DashboardPage"));
 const ScanPage = lazy(() => import("./pages/ScanPage"));
 const RecipesPage = lazy(() => import("./pages/RecipesPage"));
+const PlannerPage = lazy(() => import("./pages/PlannerPage"));
 const ChatPage = lazy(() => import("./pages/ChatPage"));
 const PersonsPage = lazy(() => import("./pages/PersonsPage"));
 const CatsPage = lazy(() => import("./pages/CatsPage"));
@@ -42,6 +43,7 @@ const App = () => {
               <Route path="/" element={<InventoryPage />} />
               <Route path="/dashboard" element={<DashboardPage />} />
               <Route path="/scan" element={<ScanPage />} />
+              <Route path="/planner" element={<PlannerPage />} />
               <Route path="/recipes" element={<RecipesPage />} />
               <Route path="/chat" element={<ChatPage />} />
               <Route path="/persons" element={<PersonsPage />} />

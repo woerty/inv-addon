@@ -415,3 +415,142 @@ export interface DashboardProductDetail {
   history: ProductHistoryEntry[];
   stats: ProductStats;
 }
+
+// ── Meal planner ──────────────────────────────────────────────────
+
+export type MealSlot = "frueh" | "mittag" | "abend";
+
+export interface DishIngredientInput {
+  name: string;
+  amount: string;
+  /** Kept in the house anyway (salt, oil): never on the shopping list. */
+  staple: boolean;
+  picnic_id: string | null;
+  picnic_name: string | null;
+  /** Packs of the Picnic product one batch of the dish uses. */
+  packs: number;
+}
+
+export interface DishIngredient extends DishIngredientInput {
+  id: number;
+}
+
+export interface DishInput {
+  name: string;
+  description: string;
+  instructions: string;
+  servings: number;
+  ingredients: DishIngredientInput[];
+}
+
+export interface Dish extends Omit<DishInput, "ingredients"> {
+  id: number;
+  /** Created by the planning assistant, not accepted yet. */
+  draft: boolean;
+  ingredients: DishIngredient[];
+}
+
+export interface PlanEntry {
+  id: number;
+  /** ISO date, e.g. "2026-12-21". */
+  day: string;
+  slot: MealSlot;
+  position: number;
+  dish_id: number | null;
+  title: string;
+  note: string;
+  /** Portions cooked; null = one per person eating. */
+  servings: number | null;
+  /** Suggested by the planning assistant, not accepted yet. */
+  proposed: boolean;
+  person_ids: number[];
+}
+
+export interface PlanEntryInput {
+  day: string;
+  slot: MealSlot;
+  dish_id?: number | null;
+  title?: string;
+  /** Omitted = everybody. */
+  person_ids?: number[];
+  note?: string;
+  servings?: number | null;
+}
+
+export interface PlanEntryUpdate {
+  day?: string;
+  slot?: MealSlot;
+  index?: number;
+  title?: string;
+  person_ids?: number[];
+  note?: string;
+  servings?: number | null;
+}
+
+export interface NeedUse {
+  title: string;
+  day: string;
+  packs: number;
+}
+
+export interface StockHint {
+  name: string;
+  quantity: number;
+}
+
+export interface NeedItem {
+  picnic_id: string;
+  name: string;
+  unit_quantity: string | null;
+  image_url: string | null;
+  price_cents: number | null;
+  packs: number;
+  needed: number;
+  stock: number;
+  in_cart: number;
+  incoming: number;
+  missing: number;
+  uses: NeedUse[];
+  similar_stock: StockHint[];
+}
+
+export interface UnlinkedNeed {
+  name: string;
+  ingredient_ids: number[];
+  amounts: string[];
+  uses: NeedUse[];
+  similar_stock: StockHint[];
+}
+
+export interface NeedsResponse {
+  start: string;
+  end: string;
+  items: NeedItem[];
+  unlinked: UnlinkedNeed[];
+  entries: number;
+  entries_without_dish: number;
+  picnic_live: boolean;
+  picnic_error: string | null;
+}
+
+export interface ToCartResponse {
+  added: { picnic_id: string; count: number }[];
+  failed: { picnic_id: string; error: string }[];
+}
+
+export interface LinkSuggestion {
+  picnic_id: string;
+  name: string;
+  unit_quantity: string | null;
+  image_url: string | null;
+  price_cents: number | null;
+  used_before: boolean;
+}
+
+export interface PlannerAssistantResponse {
+  reply: string;
+  added: number;
+  removed: number;
+  new_dishes: number;
+  skipped: string[];
+}

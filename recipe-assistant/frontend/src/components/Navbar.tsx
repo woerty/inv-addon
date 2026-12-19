@@ -17,6 +17,7 @@ import DashboardIcon from "@mui/icons-material/Dashboard";
 import InventoryIcon from "@mui/icons-material/Inventory2";
 import QrCodeScannerIcon from "@mui/icons-material/QrCodeScanner";
 import RestaurantIcon from "@mui/icons-material/Restaurant";
+import CalendarMonthIcon from "@mui/icons-material/CalendarMonth";
 import ChatIcon from "@mui/icons-material/Chat";
 import PeopleIcon from "@mui/icons-material/People";
 import PetsIcon from "@mui/icons-material/Pets";
@@ -30,6 +31,7 @@ const NAV_ITEMS = [
   { path: "/", label: "Inventar", icon: <InventoryIcon /> },
   { path: "/dashboard", label: "Dashboard", icon: <DashboardIcon /> },
   { path: "/scan", label: "Scannen", icon: <QrCodeScannerIcon /> },
+  { path: "/planner", label: "Wochenplan", icon: <CalendarMonthIcon /> },
   { path: "/recipes", label: "Rezepte", icon: <RestaurantIcon /> },
   { path: "/chat", label: "Chat", icon: <ChatIcon /> },
   { path: "/persons", label: "Personen", icon: <PeopleIcon /> },

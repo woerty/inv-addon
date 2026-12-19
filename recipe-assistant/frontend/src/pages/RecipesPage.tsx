@@ -13,7 +13,7 @@ import {
 import Grid from "@mui/material/Grid";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { getRecipeSuggestions, generateRecipeImage, getPersons } from "../api/client";
+import { createDish, getRecipeSuggestions, generateRecipeImage, getPersons } from "../api/client";
 import type { Recipe, Person } from "../types";
 
 const RecipesPage = () => {
@@ -23,6 +23,38 @@ const RecipesPage = () => {
   const [error, setError] = useState("");
   const [recipeImage, setRecipeImage] = useState("");
   const [generateImages, setGenerateImages] = useState(false);
+  const [savedAs, setSavedAs] = useState<string | null>(null);
+
+  /** "250 g Spaghetti" -> amount "250 g", name "Spaghetti"; no leading
+   *  number -> all of it is the name. */
+  const splitIngredient = (line: string) => {
+    const match = line.trim().match(
+      /^((?:ca\.?\s*)?[\d.,/½¼¾]+(?:\s*-\s*[\d.,/]+)?\s*(?:kg|g|ml|cl|l|EL|TL|Stück|Stk\.?|Prisen?|Dosen?|Bund|Zehen?|Packung(?:en)?|Pck\.?|Becher|Scheiben?|Tassen?)?)\s+(.+)$/i
+    );
+    return match ? { amount: (match[1] ?? "").trim(), name: (match[2] ?? "").trim() } : { amount: "", name: line.trim() };
+  };
+
+  const saveAsDish = async (recipe: Recipe) => {
+    try {
+      await createDish({
+        name: recipe.name,
+        description: recipe.short_description,
+        instructions: recipe.instructions,
+        // The suggestions don't say for how many; two is the household.
+        servings: 2,
+        ingredients: recipe.ingredients.filter((line) => line.trim()).map((line) => ({
+          ...splitIngredient(line),
+          staple: false,
+          picnic_id: null,
+          picnic_name: null,
+          packs: 1,
+        })),
+      });
+      setSavedAs(recipe.name);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Fehler beim Speichern.");
+    }
+  };
 
   // Persons
   const [persons, setPersons] = useState<Person[]>([]);
@@ -188,9 +220,17 @@ const RecipesPage = () => {
             variant="outlined"
             color="secondary"
             onClick={() => setSelectedRecipe(null)}
-            sx={{ mt: 2 }}
+            sx={{ mt: 2, mr: 1 }}
           >
             Zurück zur Auswahl
+          </Button>
+          <Button
+            variant="contained"
+            onClick={() => saveAsDish(selectedRecipe)}
+            disabled={savedAs === selectedRecipe.name}
+            sx={{ mt: 2 }}
+          >
+            {savedAs === selectedRecipe.name ? "Im Wochenplan gespeichert" : "Als Gericht für den Wochenplan speichern"}
           </Button>
         </Paper>
       )}

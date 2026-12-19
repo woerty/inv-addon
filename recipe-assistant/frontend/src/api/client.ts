@@ -28,6 +28,15 @@ import type {
   PromoteBarcodeResponse,
   DashboardSummary,
   DashboardProductDetail,
+  Dish,
+  DishInput,
+  PlanEntry,
+  PlanEntryInput,
+  PlanEntryUpdate,
+  NeedsResponse,
+  ToCartResponse,
+  LinkSuggestion,
+  PlannerAssistantResponse,
 } from "../types";
 
 const basePath = new URL(document.baseURI).pathname.replace(/\/$/, "");
@@ -354,4 +363,83 @@ export const getDashboardProductDetail = (barcode: string, days: number = 30) =>
 export const togglePin = (barcode: string) =>
   request<{ barcode: string; is_pinned: boolean }>(`/dashboard/pin/${encodeURIComponent(barcode)}`, {
     method: "PATCH",
+  });
+
+// Meal planner
+export const getDishes = () => request<Dish[]>("/planner/dishes");
+
+export const getDish = (id: number) => request<Dish>(`/planner/dishes/${id}`);
+
+export const createDish = (data: DishInput) =>
+  request<Dish>("/planner/dishes", { method: "POST", body: JSON.stringify(data) });
+
+export const updateDish = (id: number, data: DishInput) =>
+  request<Dish>(`/planner/dishes/${id}`, { method: "PUT", body: JSON.stringify(data) });
+
+export const deleteDish = (id: number) =>
+  request<{ message: string }>(`/planner/dishes/${id}`, { method: "DELETE" });
+
+export const getPlan = (start: string, end: string) =>
+  request<PlanEntry[]>(`/planner/plan?start=${start}&end=${end}`);
+
+export const createPlanEntry = (data: PlanEntryInput) =>
+  request<PlanEntry>("/planner/plan/entries", { method: "POST", body: JSON.stringify(data) });
+
+export const updatePlanEntry = (id: number, data: PlanEntryUpdate) =>
+  request<PlanEntry>(`/planner/plan/entries/${id}`, { method: "PUT", body: JSON.stringify(data) });
+
+export const copyPlanEntry = (id: number, day: string, slot: string) =>
+  request<PlanEntry>(`/planner/plan/entries/${id}/copy`, {
+    method: "POST",
+    body: JSON.stringify({ day, slot }),
+  });
+
+export const deletePlanEntry = (id: number) =>
+  request<{ message: string }>(`/planner/plan/entries/${id}`, { method: "DELETE" });
+
+/** Accept the listed proposals, or all in the range when `ids` is omitted. */
+export const acceptProposals = (start: string, end: string, ids?: number[]) =>
+  request<{ accepted: number }>("/planner/plan/proposals/accept", {
+    method: "POST",
+    body: JSON.stringify({ start, end, ids }),
+  });
+
+export const discardProposals = (start: string, end: string, ids?: number[]) =>
+  request<{ discarded: number }>("/planner/plan/proposals/discard", {
+    method: "POST",
+    body: JSON.stringify({ start, end, ids }),
+  });
+
+export const getNeeds = (start: string, end: string, includeProposed: boolean) =>
+  request<NeedsResponse>(
+    `/planner/needs?start=${start}&end=${end}&include_proposed=${includeProposed}`
+  );
+
+export const needsToCart = (items: { picnic_id: string; count: number }[]) =>
+  request<ToCartResponse>("/planner/needs/to-cart", {
+    method: "POST",
+    body: JSON.stringify({ items }),
+  });
+
+export const getLinkSuggestions = (name: string) =>
+  request<LinkSuggestion[]>(`/planner/link-suggestions?name=${encodeURIComponent(name)}`);
+
+export const linkIngredient = (
+  id: number,
+  data: { picnic_id: string | null; picnic_name?: string | null; packs?: number; same_name?: boolean }
+) =>
+  request<{ changed: number }>(`/planner/ingredients/${id}/link`, {
+    method: "PUT",
+    body: JSON.stringify(data),
+  });
+
+export const askPlanner = (
+  start: string,
+  end: string,
+  message: string,
+  history: { role: "user" | "assistant"; content: string }[]
+) =>
+  request<PlannerAssistantResponse>("/planner/assistant", {
+    method: "POST",
+    body: JSON.stringify({ start, end, message, history }),
   });
