@@ -21,7 +21,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -38,6 +38,7 @@ from app.schemas.picnic import (
     ImportFetchResponse,
     OffersResponse,
     PendingOrdersResponse,
+    RecentOrdersResponse,
     PicnicLoginSendCodeRequest,
     PicnicLoginSendCodeResponse,
     PicnicLoginStartResponse,
@@ -62,7 +63,7 @@ from app.services.picnic.checkout import (
     place_order,
 )
 from app.services.picnic.offers import get_offers
-from app.services.picnic.orders import parse_pending_orders
+from app.services.picnic.orders import parse_pending_orders, parse_recent_orders
 from app.services.picnic.client import (
     PicnicClientProtocol,
     PicnicNotConfigured,
@@ -433,6 +434,21 @@ async def get_pending_orders(
     except Exception:
         log.exception("Failed to fetch pending orders")
         return PendingOrdersResponse(orders=[], quantity_map={})
+
+
+@router.get("/orders/recent", response_model=RecentOrdersResponse)
+async def get_recent_orders(
+    completed: int = Query(2, ge=0, le=5, description="How many delivered orders to include"),
+    client: PicnicClientProtocol = Depends(get_picnic_client),
+    _: None = Depends(_require_enabled),
+):
+    """Upcoming deliveries with slot and live ETA, then the last delivered ones (for voice assistants)."""
+    try:
+        return await parse_recent_orders(client, completed)
+    except PicnicNotConfigured:
+        raise HTTPException(status_code=503, detail={"error": "picnic_not_configured"})
+    except PicnicReauthRequired:
+        raise HTTPException(status_code=503, detail={"error": "picnic_reauth_required"})
 
 
 # ── Offers ────────────────────────────────────────────────────────────────────

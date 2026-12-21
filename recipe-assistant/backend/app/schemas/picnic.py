@@ -163,11 +163,23 @@ class PendingOrder(BaseModel):
     total_items: int
     total_price_cents: int | None = None
     items: list[PendingOrderItem]
+    # Booked two-hour window, Picnic's live arrival estimate (set on the day of
+    # delivery) and, once delivered, when the driver actually arrived.
+    slot_start: datetime | None = None
+    slot_end: datetime | None = None
+    eta_start: datetime | None = None
+    eta_end: datetime | None = None
+    delivered_at: datetime | None = None
 
 
 class PendingOrdersResponse(BaseModel):
     orders: list[PendingOrder]
     quantity_map: dict[str, int]
+
+
+class RecentOrdersResponse(BaseModel):
+    """Upcoming deliveries first, then the newest delivered ones."""
+    orders: list[PendingOrder]
 
 
 # ── Delivery slots / checkout ─────────────────────────────────────

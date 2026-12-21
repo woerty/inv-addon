@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from tests.fixtures.picnic.fake_client import FakePicnicClient
-from app.services.picnic.orders import parse_pending_orders
+from app.services.picnic.orders import parse_pending_orders, parse_recent_orders
 
 
 def _make_delivery(delivery_id: str, status: str, items: list[dict]) -> dict:
@@ -196,3 +196,75 @@ async def test_parse_pending_orders_empty_when_all_completed():
     result = await parse_pending_orders(client)
     assert len(result.orders) == 0
     assert result.quantity_map == {}
+
+
+# ── Recent orders (pending + last delivered) ─────────────────────────────────
+
+
+def _summary(delivery_id: str, status: str, window_start: str) -> dict:
+    return {"delivery_id": delivery_id, "status": status, "slot": {"window_start": window_start}}
+
+
+async def test_parse_recent_orders_pending_then_last_completed():
+    """Upcoming deliveries first, then the newest N delivered ones; cancelled are skipped."""
+    client = FakePicnicClient()
+    client.deliveries_summary = [
+        _summary("old", "COMPLETED", "2026-12-01T19:00:00+01:00"),
+        _summary("cur", "CURRENT", "2026-12-21T19:00:00+01:00"),
+        _summary("gone", "CANCELLED", "2026-12-18T19:00:00+01:00"),
+        _summary("mid", "COMPLETED", "2026-12-14T19:00:00+01:00"),
+        _summary("new", "COMPLETED", "2026-12-17T19:00:00+01:00"),
+    ]
+    client.delivery_details = {
+        d: _make_delivery(d, "X", [_make_item("s100", "Milch", 1)])
+        for d in ("old", "cur", "mid", "new")
+    }
+    result = await parse_recent_orders(client, completed=2)
+    assert [o.delivery_id for o in result.orders] == ["cur", "new", "mid"]
+
+
+async def test_parse_recent_orders_completed_zero_gives_only_pending():
+    client = FakePicnicClient()
+    client.deliveries_summary = [
+        _summary("cur", "CURRENT", "2026-12-21T19:00:00+01:00"),
+        _summary("new", "COMPLETED", "2026-12-17T19:00:00+01:00"),
+    ]
+    client.delivery_details = {"cur": _make_delivery("cur", "CURRENT", [_make_item("s1", "A", 1)])}
+    result = await parse_recent_orders(client, completed=0)
+    assert [o.delivery_id for o in result.orders] == ["cur"]
+
+
+async def test_orders_carry_slot_and_eta():
+    """The summary's slot window and Picnic's live ETA (eta2) are passed through."""
+    client = FakePicnicClient()
+    client.deliveries_summary = [{
+        "delivery_id": "d1",
+        "status": "CURRENT",
+        "slot": {"window_start": "2026-12-21T19:00:00.000+01:00",
+                 "window_end": "2026-12-21T21:00:00.000+01:00"},
+        "eta2": {"start": "2026-12-21T20:19:37.273+01:00",
+                 "end": "2026-12-21T20:39:37.273+01:00"},
+    }]
+    detail = _make_delivery("d1", "CURRENT", [_make_item("s100", "A", 1)])
+    del detail["delivery_time"]
+    client.delivery_details = {"d1": detail}
+    for result in (await parse_recent_orders(client, completed=0), await parse_pending_orders(client)):
+        order = result.orders[0]
+        assert (order.slot_start.hour, order.slot_end.hour) == (19, 21)
+        assert (order.eta_start.hour, order.eta_start.minute) == (20, 19)
+        assert (order.eta_end.hour, order.eta_end.minute) == (20, 39)
+        assert order.delivered_at is None
+
+
+async def test_completed_order_has_delivered_at():
+    client = FakePicnicClient()
+    client.deliveries_summary = [{
+        "delivery_id": "d1",
+        "status": "COMPLETED",
+        "slot": {"window_start": "2026-12-14T19:00:00+01:00", "window_end": "2026-12-14T21:00:00+01:00"},
+        "delivery_time": {"start": "2026-12-14T19:38:54.524+01:00", "end": "2026-12-14T19:43:36.439+01:00"},
+    }]
+    client.delivery_details = {"d1": _make_delivery("d1", "COMPLETED", [_make_item("s100", "A", 1)])}
+    result = await parse_recent_orders(client, completed=1)
+    order = result.orders[0]
+    assert (order.delivered_at.hour, order.delivered_at.minute) == (19, 38)

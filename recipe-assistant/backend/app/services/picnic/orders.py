@@ -8,6 +8,7 @@ from app.schemas.picnic import (
     PendingOrder,
     PendingOrderItem,
     PendingOrdersResponse,
+    RecentOrdersResponse,
 )
 from app.services.picnic.client import PicnicClientProtocol
 from app.services.picnic.import_flow import (
@@ -24,12 +25,33 @@ _COMPLETED_STATUSES = {"COMPLETED", "CANCELLED"}
 def _parse_delivery_end(detail: dict) -> datetime | None:
     """End of the delivery window; same sources as _parse_delivery_time."""
     end = (detail.get("delivery_time") or {}).get("end") or (detail.get("slot") or {}).get("window_end")
-    if not end:
+    return _parse_iso(end)
+
+
+def _parse_iso(value: str | None) -> datetime | None:
+    if not value:
         return None
     try:
-        return datetime.fromisoformat(end)
+        return datetime.fromisoformat(value)
     except ValueError:
         return None
+
+
+def _field(key: str, sub: str, summary: dict, detail: dict) -> datetime | None:
+    """summary[key][sub] or detail[key][sub]; the summary carries slot/eta2 for every delivery."""
+    for source in (summary, detail):
+        value = (source.get(key) or {}).get(sub)
+        if value:
+            return _parse_iso(value)
+    return None
+
+
+def _slot_sort_key(summary: dict) -> str:
+    return (summary.get("slot") or {}).get("window_start") or summary.get("creation_time") or ""
+
+
+def _is_pending(summary: dict) -> bool:
+    return summary.get("status", "").upper() not in _COMPLETED_STATUSES
 
 
 async def parse_pending_orders(
@@ -37,12 +59,36 @@ async def parse_pending_orders(
 ) -> PendingOrdersResponse:
     """Fetch all non-completed deliveries and build a quantity map."""
     summaries = await client.get_deliveries()
-    pending = [s for s in summaries if s.get("status", "").upper() not in _COMPLETED_STATUSES]
+    orders = await _build_orders(client, [s for s in summaries if _is_pending(s)])
 
-    orders: list[PendingOrder] = []
     quantity_map: dict[str, int] = defaultdict(int)
+    for order in orders:
+        for item in order.items:
+            quantity_map[item.picnic_id] += item.quantity
+    return PendingOrdersResponse(orders=orders, quantity_map=dict(quantity_map))
 
-    for summary in pending:
+
+async def parse_recent_orders(
+    client: PicnicClientProtocol,
+    completed: int = 2,
+) -> RecentOrdersResponse:
+    """Upcoming deliveries (soonest first), then the newest `completed` delivered ones.
+
+    Cancelled deliveries are left out. One get_delivery call per order returned.
+    """
+    summaries = await client.get_deliveries()
+    pending = sorted((s for s in summaries if _is_pending(s)), key=_slot_sort_key)
+    delivered = sorted(
+        (s for s in summaries if s.get("status", "").upper() == "COMPLETED"),
+        key=_slot_sort_key,
+        reverse=True,
+    )[:completed]
+    return RecentOrdersResponse(orders=await _build_orders(client, pending + delivered))
+
+
+async def _build_orders(client: PicnicClientProtocol, summaries: list[dict]) -> list[PendingOrder]:
+    orders: list[PendingOrder] = []
+    for summary in summaries:
         # Picnic's /deliveries/summary returns "delivery_id" (fall back to "id"
         # in case the shape ever changes). Skip rather than crash the whole batch.
         delivery_id = summary.get("delivery_id") or summary.get("id")
@@ -62,7 +108,6 @@ async def parse_pending_orders(
         merged: dict[str, PendingOrderItem] = {}
         for fi in flat_items:
             pid = fi["picnic_id"]
-            quantity_map[pid] += fi["quantity"]
             existing = merged.get(pid)
             if existing is None:
                 merged[pid] = PendingOrderItem(
@@ -99,7 +144,13 @@ async def parse_pending_orders(
                 total_items=sum(i.quantity for i in items),
                 total_price_cents=total_price_cents,
                 items=items,
+                slot_start=_field("slot", "window_start", summary, detail),
+                slot_end=_field("slot", "window_end", summary, detail),
+                eta_start=_field("eta2", "start", summary, detail),
+                eta_end=_field("eta2", "end", summary, detail),
+                delivered_at=_field("delivery_time", "start", summary, detail)
+                if summary.get("status", "").upper() == "COMPLETED"
+                else None,
             )
         )
-
-    return PendingOrdersResponse(orders=orders, quantity_map=dict(quantity_map))
+    return orders

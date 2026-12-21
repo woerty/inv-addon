@@ -108,6 +108,20 @@ async def test_get_pending_orders(client, override_picnic_client):
     assert "quantity_map" in data
 
 
+async def test_get_recent_orders(client, override_picnic_client):
+    # The sample client has one COMPLETED delivery (del-1).
+    resp = await client.get("/api/picnic/orders/recent?completed=1")
+    assert resp.status_code == 200
+    orders = resp.json()["orders"]
+    assert [o["delivery_id"] for o in orders] == ["del-1"]
+    assert orders[0]["items"]
+
+
+async def test_get_recent_orders_limits_completed(client, override_picnic_client):
+    resp = await client.get("/api/picnic/orders/recent?completed=6")
+    assert resp.status_code == 422
+
+
 async def test_get_offers(client, override_picnic_client):
     from app.services.picnic.offers import _reset_cache
     _reset_cache()
