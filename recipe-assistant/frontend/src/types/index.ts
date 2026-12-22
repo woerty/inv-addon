@@ -24,12 +24,6 @@ export interface Recipe {
   instructions: string;
 }
 
-export interface ChatMessage {
-  role: "user" | "assistant";
-  content: string;
-  timestamp?: string;
-}
-
 export interface Person {
   id: number;
   name: string;
@@ -169,8 +163,18 @@ export interface DeliverySlotsResponse {
   cart_total_price_cents: number;
 }
 
+/** What the order dialog showed; the backend refuses to order anything else. */
+export interface OrderShown {
+  /** picnic_id -> count */
+  expected_items: Record<string, number>;
+  expected_count: number;
+  expected_total_cents: number;
+  expected_slot_id: string;
+}
+
 export interface OrderPlacedResult {
   order_id: string;
+  /** "FINISHED"; anything else: sent, but Picnic did not confirm it. */
   status: string;
   total_price_cents: number | null;
 }
@@ -191,7 +195,16 @@ export interface PendingOrder {
   delivery_id: string;
   status: string;
   delivery_time: string | null;
-  total_items: number;
+  /** The booked window. */
+  slot_start: string | null;
+  slot_end: string | null;
+  /** When Picnic expects to be there; only on the day of the delivery. */
+  eta_start: string | null;
+  eta_end: string | null;
+  /** When it arrived; null for one on its way. */
+  delivered_at: string | null;
+  /** null: Picnic did not give the order's details. */
+  total_items: number | null;
   total_price_cents: number | null;
   items: PendingOrderItem[];
 }
@@ -210,9 +223,9 @@ export interface OffersResponse {
   offers: OfferItem[];
 }
 
-export interface PendingOrdersResponse {
+export interface RecentOrdersResponse {
+  /** On their way, the soonest first; then the delivered ones asked for. */
   orders: PendingOrder[];
-  quantity_map: Record<string, number>;
 }
 
 // ── Product Detail ────────────────────────────────────────────────
@@ -341,6 +354,9 @@ export interface ActivityEntry {
   product_name: string;
   details: string | null;
   timestamp: string;
+  /** Around the entry, where it changed the amount; null on old entries. */
+  quantity_before: number | null;
+  quantity_after: number | null;
 }
 
 export interface TrendSeries {
@@ -636,3 +652,135 @@ export interface GroomerRunResponse {
   /** Only when not started; German, shown as it is. */
   message?: string;
 }
+
+// --- Assistant ---
+
+export interface AssistantStatus {
+  /** There is a key for Claude. */
+  available: boolean;
+  /** Why it is not available, as a sentence. */
+  reason: string | null;
+  picnic: boolean;
+}
+
+export interface ThreadSummary {
+  id: number;
+  title: string; // "" before the first question
+  updated_at: string;
+  running: boolean;
+  pending_proposals: number;
+}
+
+export interface ThreadDetail {
+  id: number;
+  title: string;
+  items: DisplayItem[];
+  /** The answer on its way; its text comes from turnEventsUrl. */
+  running_turn_id: number | null;
+  /** Suggest a new conversation / this one takes no more questions. */
+  long: boolean;
+  closed: boolean;
+}
+
+/** What a conversation is made of, turn by turn (backend: transcript.display_items). */
+export type DisplayItem = {
+  turn_id: number;
+  status: "running" | "done" | "stopped" | "failed" | "refused";
+  cost_usd_micros: number;
+} & (
+  | { type: "question"; text: string; author: string }
+  | { type: "tools"; labels: string[] }
+  | { type: "notes"; notes: string[] }
+  | { type: "answer" | "partial" | "error"; text: string }
+  | { type: "proposal"; card: ProposalCard }
+);
+
+export type ProposalStatus =
+  | "pending" | "running" | "done" | "partial" | "failed" | "dismissed" | "expired" | "superseded";
+
+export interface ProposalResult {
+  /** One per line of the card; `key` is what identifies that line. */
+  lines: { key: string; ok: boolean; message: string }[];
+  summary?: string;
+  /** While the cart is being filled. */
+  progress?: { done: number; total: number };
+}
+
+interface Proposal<Kind extends string, Payload> {
+  id: number;
+  kind: Kind;
+  status: ProposalStatus;
+  payload: Payload;
+  result: ProposalResult | null;
+  button: string;
+}
+
+export interface CartProposal {
+  title: string;
+  total_cents: number;
+  rejected: { key: string; why: string }[];
+  lines: {
+    picnic_id: string;
+    name: string;
+    unit_quantity: string | null;
+    count: number; // to be added to what is in the cart
+    price_cents: number | null;
+    available: boolean;
+    in_cart_before: number | null; // null: nobody could tell
+    reason: string;
+  }[];
+}
+
+export interface PlanProposal {
+  summary: string;
+  entries: {
+    day: string;
+    slot: MealSlot;
+    title: string;
+    servings: number | null;
+    person_names: string[];
+    note: string;
+  }[];
+}
+
+export interface StockProposal {
+  summary: string;
+  changes: {
+    barcode: string;
+    name: string;
+    quantity_before: number;
+    new_quantity: number;
+    reason: string;
+    restock_note: string | null;
+  }[];
+}
+
+export interface RuleProposal {
+  barcode: string;
+  name: string;
+  counts_note: string | null;
+  min_quantity: number;
+  target_quantity: number;
+  before: { min_quantity: number; target_quantity: number } | null;
+  reason: string;
+  restock_note: string | null;
+}
+
+/** Something Claude suggests; it happens when a person taps the card. */
+export type ProposalCard =
+  | Proposal<"cart", CartProposal>
+  | Proposal<"plan", PlanProposal>
+  | Proposal<"stock", StockProposal>
+  | Proposal<"rule", RuleProposal>;
+
+/** The events of an answer on its way (backend: services/assistant/loop.py). */
+export interface TurnEvents {
+  status: { text: string };
+  tool: { name: string; label: string; phase: "start" | "run" | "end"; detail?: string };
+  text: { text: string }; // to be added
+  reset: { text: string }; // to be put in place of all text so far
+  proposal: ProposalCard;
+  done: { status: DisplayItem["status"]; cost_usd_micros: number };
+  error: { message: string; status: DisplayItem["status"]; cost_usd_micros: number };
+}
+export type TurnEvent = keyof TurnEvents;

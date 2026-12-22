@@ -6,8 +6,9 @@ validates, owns the transaction (services only flush) and talks to Picnic.
 
 Picnic is asked live in two places only: reading cart and open orders for the
 need (cached for a minute, because the date range gets changed a lot while
-planning), and putting the need into the cart. The cart is never checked out.
-What speaks against filling it (CartConflict) becomes a 409 in app.main.
+planning; `fresh` asks anew), and putting the need into the cart. The cart is
+never checked out. What speaks against filling it (CartConflict) becomes a 409
+in app.main.
 """
 
 from __future__ import annotations
@@ -247,12 +248,14 @@ async def get_needs(
     start: date,
     end: date,
     include_proposed: bool = False,
+    fresh: bool = False,
     db: AsyncSession = Depends(get_db),
     client: PicnicClientProtocol = Depends(page_picnic),
 ):
+    """`fresh`: ask Picnic now, for a page that knows or fears that the cart changed."""
     _check_range(start, end)
     cart, incoming, problem = await plan_ops.cart_and_orders(
-        db, client, enabled=_picnic_enabled()
+        db, client, enabled=_picnic_enabled(), fresh=fresh
     )
     needs = await meal_plan.compute_needs(
         db, start, end, include_proposed=include_proposed, cart=cart, incoming=incoming

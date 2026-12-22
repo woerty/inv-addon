@@ -210,9 +210,12 @@ def forget_live_cart() -> None:
 @contextmanager
 def changing_cart() -> Iterator[None]:
     """Around each request that changes the cart; around every line of a list, not once
-    around the list. After an error too: Picnic may have done it all the same."""
-    global _changing
+    around the list. After an error too: Picnic may have done it all the same. Nor
+    is a need counted meanwhile with the cart from before: its read waits its turn."""
+    global _changing, _live, _changed_since
     _changing += 1
+    if _live is not None:  # no other generation: nothing has changed yet
+        _live, _changed_since = None, True
     try:
         yield
     finally:
@@ -246,13 +249,14 @@ def _without_cart(reason: str) -> tuple[dict[str, int], dict[str, int], str]:
 
 
 async def cart_and_orders(
-    db: AsyncSession, client: PicnicClientProtocol | None, *, enabled: bool
+    db: AsyncSession, client: PicnicClientProtocol | None, *, enabled: bool, fresh: bool = False
 ) -> tuple[dict[str, int], dict[str, int], str | None]:
     """Cart and incoming quantities by picnic_id, plus why they are missing.
 
     A failure is not an error for the caller: the need is still worth showing,
     only without what is already ordered. `enabled`: Picnic is set up at all;
-    `client` None: it is, but nobody is logged in.
+    `client` None: it is, but nobody is logged in. `fresh`: ask Picnic also
+    when the last answer is young enough.
 
     When the cart changes during the read, the answer may be from before that.
     """
@@ -261,7 +265,7 @@ async def cart_and_orders(
         return _without_cart("Picnic ist nicht eingerichtet.")
     if client is None:
         return _without_cart("Picnic-Anmeldung fehlt oder ist abgelaufen.")
-    if _live is not None and live_cart_fresh():
+    if _live is not None and live_cart_fresh() and not fresh:
         return _live[1], _live[2], None
     generation = _live_generation
     try:

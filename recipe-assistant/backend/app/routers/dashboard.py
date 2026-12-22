@@ -7,7 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import get_db
 from app.models.inventory import InventoryItem
-from app.schemas.dashboard import DashboardSummary, ProductDetailResponse
+from app.schemas.dashboard import ActivityEntry, DashboardSummary, ProductDetailResponse
 from app.services.dashboard import (
     get_pinned_products,
     get_low_stock,
@@ -48,6 +48,15 @@ async def dashboard_summary(
         restock_costs=await get_restock_costs(db, days=days),
         storage_locations=await get_storage_location_counts(db),
     )
+
+
+@router.get("/activity", response_model=list[ActivityEntry])
+async def recent_activity(
+    limit: Annotated[int, Query(ge=1, le=500)] = 200,
+    db: AsyncSession = Depends(get_db),
+):
+    """The latest changes to the stock, the newest first."""
+    return await get_recent_activity(db, limit=limit)
 
 
 @router.get("/product/{barcode}", response_model=ProductDetailResponse)

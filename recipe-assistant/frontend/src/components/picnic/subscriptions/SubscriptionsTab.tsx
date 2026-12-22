@@ -3,32 +3,43 @@ import { Box, Button, CircularProgress, Typography } from "@mui/material";
 import AddIcon from "@mui/icons-material/Add";
 import PlaylistAddCheckIcon from "@mui/icons-material/PlaylistAddCheck";
 import { reconcileTrackedProducts } from "../../../api/client";
+import { fillCart, usePicnicCart } from "../../../hooks/usePicnicCart";
+import { usePicnicPendingOrders } from "../../../hooks/usePicnicOrders";
 import { useTrackedProducts } from "../../../hooks/useTrackedProducts";
+import { cartCounts } from "../../../utils/cart";
+import { errorText } from "../../../utils/format";
+import { useConfirm } from "../../common/ConfirmProvider";
+import EmptyState from "../../common/EmptyState";
+import ErrorState from "../../common/ErrorState";
+import LoadingState from "../../common/LoadingState";
 import { useNotification } from "../../NotificationProvider";
+import { useRegisterRefresh } from "../../RefreshProvider";
+import NewRuleDialog, { type RuleSubject } from "./NewRuleDialog";
 import SubscriptionCard from "./SubscriptionCard";
 import TrackedProductForm from "../../tracked/TrackedProductForm";
-import PromoteBarcodeDialog from "../PromoteBarcodeDialog";
 import type { TrackedProduct, TrackedProductCreate, TrackedProductUpdate } from "../../../types";
 
-interface SubscriptionsTabProps {
-  orderQuantities: Record<string, number>;
-  /** Called after "Jetzt prüfen" so the cart and order views catch up. */
-  onReconciled?: () => void;
-}
-
-export default function SubscriptionsTab({ orderQuantities, onReconciled }: SubscriptionsTabProps) {
-  const { items, loading, create, update, remove, promote, refetch } = useTrackedProducts();
+/** The restock rules, and the form for all of them. */
+export default function SubscriptionsTab() {
+  const { items, loading, error, create, update, remove, refetch } = useTrackedProducts();
   const { notify } = useNotification();
-  const [formOpen, setFormOpen] = useState(false);
-  const [editTarget, setEditTarget] = useState<TrackedProduct | null>(null);
-  const [promoteTarget, setPromoteTarget] = useState<TrackedProduct | null>(null);
+  const confirm = useConfirm();
+  const { cart, filling } = usePicnicCart();
+  const { quantityMap: onOrder } = usePicnicPendingOrders();
+  const inCart = cartCounts(cart);
+  const [choosing, setChoosing] = useState(false);
+  /** What the open form is for; kept while it fades out. */
+  const [form, setForm] = useState<{ open: boolean; subject?: RuleSubject; existing?: TrackedProduct }>({ open: false });
   const [checking, setChecking] = useState(false);
+
+  useRegisterRefresh(refetch);
 
   // Runs the same check the backend does every few hours.
   const handleCheckNow = async () => {
     setChecking(true);
     try {
-      const result = await reconcileTrackedProducts();
+      // Up to ten new barcodes are looked up first.
+      const result = await fillCart(10 + items.length, reconcileTrackedProducts, (r) => r.added.length > 0);
       const parts = [
         result.added.length > 0 &&
           `In den Warenkorb gelegt: ${result.added.map((a) => `${a.quantity}× ${a.name}`).join(", ")}`,
@@ -39,9 +50,8 @@ export default function SubscriptionsTab({ orderQuantities, onReconciled }: Subs
       const severity = result.failed.length > 0 ? "error" : result.added.length > 0 ? "success" : "info";
       notify(parts.length > 0 ? parts.join(" · ") : "Alles aufgefüllt, nichts nachzulegen", severity);
       refetch();
-      onReconciled?.();
     } catch (e) {
-      notify(e instanceof Error ? e.message : "Prüfung fehlgeschlagen", "error");
+      notify(errorText(e, "Prüfung fehlgeschlagen"), "error");
     } finally {
       setChecking(false);
     }
@@ -49,82 +59,88 @@ export default function SubscriptionsTab({ orderQuantities, onReconciled }: Subs
 
   const handleCreate = async (data: TrackedProductCreate) => {
     await create(data);
-    notify("Abo erstellt", "success");
+    notify("Nachkauf-Regel angelegt", "success");
   };
 
   const handleUpdate = async (barcode: string, data: TrackedProductUpdate) => {
     await update(barcode, data);
-    notify("Abo aktualisiert", "success");
+    notify("Nachkauf-Regel geändert", "success");
   };
 
   const handleDelete = async (item: TrackedProduct) => {
-    if (!window.confirm(`"${item.picnic_name || item.name}" wirklich löschen?`)) return;
-    await remove(item.barcode);
-    notify("Abo gelöscht", "success");
+    const sure = await confirm({
+      title: "Nachkauf-Regel löschen?",
+      text: `„${item.picnic_name || item.name}“ wird dann nicht mehr von selbst in den Warenkorb gelegt.`,
+      confirmLabel: "Löschen",
+      danger: true,
+    });
+    if (!sure) return;
+    try {
+      await remove(item.barcode);
+      notify("Nachkauf-Regel gelöscht", "success");
+    } catch (e) {
+      notify(errorText(e, "Die Nachkauf-Regel ließ sich nicht löschen."), "error");
+    }
   };
 
-  const handleFormClose = () => {
-    setFormOpen(false);
-    setEditTarget(null);
-  };
+  // Read again after a change: what is on screen stays meanwhile.
+  if (loading && items.length === 0) return <LoadingState />;
+  if (error) return <ErrorState message={error} onRetry={refetch} />;
 
-  if (loading) {
-    return <Box display="flex" justifyContent="center" py={4}><CircularProgress /></Box>;
-  }
-
+  const { subject } = form;
   return (
-    <Box>
-      <Box display="flex" justifyContent="space-between" alignItems="center" mb={2}>
-        <Typography variant="h6">Abos ({items.length})</Typography>
-        <Box display="flex" gap={1}>
-          <Button
-            startIcon={checking ? <CircularProgress size={16} /> : <PlaylistAddCheckIcon />}
-            variant="outlined"
-            size="small"
-            onClick={handleCheckNow}
-            disabled={checking || items.length === 0}
-          >
-            Jetzt prüfen
-          </Button>
-          <Button startIcon={<AddIcon />} variant="contained" size="small" onClick={() => setFormOpen(true)}>
-            Neues Abo
-          </Button>
-        </Box>
+    <>
+      <Box sx={{ display: "flex", flexWrap: "wrap", gap: 1, mb: 1 }}>
+        <Button startIcon={<AddIcon />} variant="contained" onClick={() => setChoosing(true)} sx={{ minHeight: 44 }}>
+          Neue Regel
+        </Button>
+        <Button
+          startIcon={checking || filling ? <CircularProgress size={16} color="inherit" /> : <PlaylistAddCheckIcon />}
+          variant="outlined"
+          onClick={handleCheckNow}
+          disabled={checking || filling || items.length === 0}
+          sx={{ minHeight: 44 }}
+        >
+          Jetzt prüfen
+        </Button>
       </Box>
+      <Typography variant="body2" color="text.secondary" sx={{ mb: 1 }}>
+        Fällt der Vorrat unter die Mindestmenge, legt die App das Produkt von selbst in den Warenkorb. Bestellt wird damit nichts.
+      </Typography>
       {items.length === 0 ? (
-        <Typography color="text.secondary" textAlign="center" py={4}>
-          Noch keine Abos eingerichtet
-        </Typography>
+        <EmptyState title="Noch keine Nachkauf-Regeln" />
       ) : (
         items.map(item => (
           <SubscriptionCard
             key={item.barcode}
             item={item}
-            onOrder={orderQuantities[item.picnic_id] ?? 0}
-            onEdit={setEditTarget}
+            inCart={inCart[item.picnic_id] ?? 0}
+            onOrder={onOrder[item.picnic_id] ?? 0}
+            onEdit={(existing) => setForm({ open: true, existing })}
             onDelete={handleDelete}
           />
         ))
       )}
+      <NewRuleDialog
+        open={choosing}
+        rules={items}
+        onClose={() => setChoosing(false)}
+        onPick={(picked) => {
+          setChoosing(false);
+          setForm({ open: true, subject: picked });
+        }}
+      />
       <TrackedProductForm
-        open={formOpen || editTarget !== null}
-        mode={editTarget ? "edit" : "create"}
-        existing={editTarget ?? undefined}
-        onClose={handleFormClose}
+        open={form.open}
+        mode={form.existing ? "edit" : "create"}
+        existing={form.existing}
+        product={subject && "product" in subject ? subject.product : undefined}
+        initialBarcode={subject && "barcode" in subject ? subject.barcode : undefined}
+        initialName={subject && "barcode" in subject ? subject.name : undefined}
+        onClose={() => setForm((now) => ({ ...now, open: false }))}
         onSubmitCreate={handleCreate}
         onSubmitUpdate={handleUpdate}
       />
-      {promoteTarget && (
-        <PromoteBarcodeDialog
-          tracked={promoteTarget}
-          onClose={() => setPromoteTarget(null)}
-          onPromote={async (synthBarcode, newBarcode) => {
-            const result = await promote(synthBarcode, newBarcode);
-            refetch();
-            return result;
-          }}
-        />
-      )}
-    </Box>
+    </>
   );
 }

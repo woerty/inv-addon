@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import date, datetime
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 
 class StorageLocationCreate(BaseModel):
@@ -44,7 +44,14 @@ class BarcodeRemoveRequest(BaseModel):
 
 
 class InventoryUpdateRequest(BaseModel):
-    quantity: int | None = None
+    """Only what is sent changes. expiration_date: null takes the date away."""
+
+    name: str | None = None
+    category: str | None = None
+    quantity: int | None = Field(default=None, ge=0)
+    # The amount on the screen when the new one was chosen: if the stock is
+    # another by now, nothing is changed (409 quantity_changed).
+    seen_quantity: int | None = None
     storage_location: str | None = None
     expiration_date: date | None = None
     include_in_sheet: bool | None = None

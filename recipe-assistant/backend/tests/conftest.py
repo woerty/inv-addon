@@ -8,10 +8,11 @@ from httpx import ASGITransport, AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from app import main
-from app.database import Base, get_db
+from app.database import Base, get_db, get_session_factory
 from app.main import app
 from app.services import image_backfill, restock_queue
 from app.services.assistant import picnic_reads
+from app.services.assistant.hub import hub
 from app.services.image_backfill import ImageBackfill, get_image_backfill
 from app.services.picnic import searches
 from app.services.picnic.client import get_picnic_client
@@ -107,6 +108,12 @@ def reset_picnic_pacer():
 
 
 @pytest.fixture(autouse=True)
+def reset_assistant_hub():
+    """The database starts its ids anew in every test, so must the events of the turns."""
+    hub.reset()
+
+
+@pytest.fixture(autouse=True)
 def mock_lookup_barcode():
     """Mock the barcode lookup to avoid real HTTP calls during tests."""
     found = AsyncMock(return_value={"name": "Testprodukt", "category": "Testkategorie"})
@@ -150,6 +157,7 @@ async def override_get_db() -> AsyncGenerator[AsyncSession, None]:
 
 
 app.dependency_overrides[get_db] = override_get_db
+app.dependency_overrides[get_session_factory] = lambda: TestingSessionLocal
 
 
 @pytest_asyncio.fixture

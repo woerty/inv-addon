@@ -1,7 +1,8 @@
 from __future__ import annotations
 
+from collections import defaultdict
 from dataclasses import replace
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from typing import Any
 
 from sqlalchemy import select
@@ -9,6 +10,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.inventory import InventoryItem, StorageLocation
+from app.models.log import InventoryLog
 from app.models.picnic import (
     PicnicDeliveryImport,
     PicnicProduct,
@@ -21,15 +23,20 @@ from app.schemas.picnic import (
     ImportFetchResponse,
     MatchSuggestion,
 )
-from app.services.inventory_ops import items_for_update, log_action
+from app.services.inventory_ops import items_for_update, log_action, logged_quantities, logged_since
 from app.services.picnic.catalog import PicnicProductData, lock_products, upsert_product
 from app.services.picnic.client import PicnicClientProtocol
-from app.services.picnic.ean_links import pair_by_hand, picnic_says_otherwise
+from app.services.picnic.ean_links import pair_by_hand, picnic_says_otherwise, product_of
 from app.services.picnic.matching import (
     MatchCandidate,
     compute_match_suggestions,
 )
 from app.services.tracked_products import is_synthetic_barcode, make_synthetic_barcode
+
+#: From this likeness of the names on, a line is taken for the item in the inventory.
+MATCH_FROM = 92.0
+#: What the history calls packs that somebody put away one by one.
+SCANNED_IN = ("scan-in", "add")
 
 
 def _quantity(line: dict[str, Any], product: dict[str, Any]) -> int:
@@ -207,6 +214,67 @@ async def suggestions_for_item(
     ]
 
 
+class Scanned:
+    """Packs scanned in since the delivery came. Each counts for one line only."""
+
+    def __init__(self) -> None:
+        self._products: dict[str, int] = defaultdict(int)
+        self._unknown: dict[str, int] = defaultdict(int)
+
+    def add(self, barcode: str, picnic_id: str | None, packs: int) -> None:
+        if picnic_id is not None:
+            self._products[picnic_id] += packs
+        else:
+            self._unknown[barcode] += packs
+
+    def of_product(self, picnic_id: str) -> int:
+        return self._products.pop(picnic_id, 0)
+
+    def of_unknown(self, barcode: str) -> int:
+        """Of a barcode no product is known for yet: scanned for the first time."""
+        return self._unknown.pop(barcode, 0)
+
+
+async def scanned_since(db: AsyncSession, came_at: datetime | None) -> Scanned:
+    scanned = Scanned()
+    if came_at is None:
+        return scanned
+    _, since = logged_since(db, came_at if came_at.tzinfo else came_at.replace(tzinfo=UTC))
+    entries = await db.scalars(select(InventoryLog).where(since, InventoryLog.action.in_(SCANNED_IN)))
+    packs: dict[str, int] = defaultdict(int)
+    for entry in entries:
+        before, after = logged_quantities(entry)
+        if after is not None:
+            # An entry that says only what there is now is one scan, see logged_quantities.
+            packs[entry.barcode] += max(after - before, 0) if before is not None else 1
+    for barcode, count in packs.items():
+        scanned.add(barcode, await product_of(db, barcode), count)
+    return scanned
+
+
+async def sure_item(
+    db: AsyncSession, line: dict[str, Any], found: list[MatchSuggestion],
+    candidates: list[MatchCandidate], scanned: Scanned,
+) -> tuple[MatchSuggestion | None, int]:
+    """The item a line surely is, and how many of its packs are scanned in already.
+
+    The score ignores percentages and counts "Butter" as in "Kerrygold Butter": an item
+    whose barcode is known to be another product is never it."""
+    best = None
+    for s in found:
+        if s.score >= MATCH_FROM and await product_of(db, s.inventory_barcode) in (None, line["picnic_id"]):
+            best = s
+            break
+    # Packs scanned under a barcode nobody has linked yet may stand on any item named alike.
+    alike = {best.inventory_barcode} if best else set()
+    alike |= {
+        m.inventory_barcode
+        for m in compute_match_suggestions(line["name"], line.get("unit_quantity"), candidates)
+        if m.score >= MATCH_FROM
+    }
+    return best, scanned.of_product(line["picnic_id"]) + sum(scanned.of_unknown(b) for b in alike)
+
+
 async def fetch_import_candidates(
     session: AsyncSession,
     client: PicnicClientProtocol,
@@ -221,6 +289,8 @@ async def fetch_import_candidates(
         delivery_id = delivery_stub.get("delivery_id")
         if not delivery_id:
             continue
+        if (delivery_stub.get("status") or "COMPLETED").upper() != "COMPLETED":
+            continue  # still on its way, or cancelled: nothing to put away
         if await already_imported(session, delivery_id):
             continue
 
@@ -249,6 +319,7 @@ async def fetch_import_candidates(
     candidates = await load_match_candidates(session)
     for delivery_id, detail, items_flat in deliveries:
         import_items: list[ImportCandidate] = []
+        scanned = await scanned_since(session, _parse_delivery_time(detail))
         for item in items_flat:
             suggestions = await suggestions_for_item(
                 session,
@@ -257,16 +328,20 @@ async def fetch_import_candidates(
                 item.get("unit_quantity"),
                 candidates,
             )
-            best = suggestions[0].score if suggestions else 0.0
+            best, scanned_in = await sure_item(session, item, suggestions, candidates, scanned)
+            left = item["quantity"] - scanned_in
+            if best is not None:  # the page takes the first one
+                suggestions = [best, *(s for s in suggestions if s is not best)]
             import_items.append(
                 ImportCandidate(
                     picnic_id=item["picnic_id"],
                     picnic_name=item["name"],
                     picnic_image_id=item.get("image_id"),
                     picnic_unit_quantity=item.get("unit_quantity"),
-                    ordered_quantity=item["quantity"],
+                    ordered_quantity=left if left > 0 else item["quantity"],
                     match_suggestions=suggestions,
-                    best_confidence=best,
+                    # Below MATCH_FROM the page proposes to skip the line.
+                    best_confidence=best.score if best is not None and left > 0 else 0.0,
                 )
             )
 
@@ -358,6 +433,15 @@ async def commit_import_decisions(
     # Fetch delivery detail fresh to get quantities (we don't trust the client)
     detail = await client.get_delivery(delivery_id)
     flat = {it["picnic_id"]: it for it in merged_lines(detail)}
+    # Without the packs that were scanned in since it came, up to now.
+    candidates = await load_match_candidates(session)
+    scanned = await scanned_since(session, _parse_delivery_time(detail))
+    for line in flat.values():
+        found = await suggestions_for_item(
+            session, line["picnic_id"], line["name"], line.get("unit_quantity"), candidates
+        )
+        _, scanned_in = await sure_item(session, line, found, candidates, scanned)
+        line["quantity"] = max(line["quantity"] - scanned_in, 0)
     await mark_imported(session, delivery_id, len(decisions))
 
     # Locked until the commit, so nothing from here on may ask Picnic.
@@ -377,6 +461,11 @@ async def commit_import_decisions(
             continue
 
         qty = line["quantity"]
+        if qty == 0:  # all of them are there already
+            if decision.action == "match_existing" and decision.target_barcode in rows:
+                pairings.append(pairing_of(line, decision.target_barcode))
+            skipped += 1
+            continue
 
         if decision.action == "match_existing":
             # Schema validator already guarantees target_barcode is set for this action.

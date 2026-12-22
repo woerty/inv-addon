@@ -36,6 +36,7 @@ from app.schemas.picnic import (
     BundleTier,
     CartModifyRequest,
     CartResponse,
+    CheckoutRequest,
     DeliverySlotsResponse,
     ImportCommitRequest,
     ImportCommitResponse,
@@ -54,10 +55,12 @@ from app.schemas.picnic import (
     OrderPlacedResult,
     ProductDetailResponse,
     SetSlotRequest,
+    StockRequest,
 )
 from app.services import plan_ops
 from app.services.cart_claim import claim_cart
 from app.services.groomer import runner
+from app.services.meal_plan import stock_by_picnic_id
 from app.services.picnic import searches
 from app.services.picnic.bundles import parse_bundles
 from app.services.picnic.cart import (
@@ -66,6 +69,7 @@ from app.services.picnic.cart import (
 )
 from app.services.picnic.catalog import get_product
 from app.services.picnic.checkout import (
+    CartChangedError,
     PicnicCheckoutError,
     parse_delivery_slots,
     place_order,
@@ -438,6 +442,7 @@ async def set_slot(
 
 @router.post("/cart/checkout", response_model=OrderPlacedResult)
 async def checkout(
+    body: CheckoutRequest | None = None,
     client: PacedPicnic = Depends(page_picnic),
     _: None = Depends(_require_enabled),
 ):
@@ -445,7 +450,9 @@ async def checkout(
         # Not while the cart is being filled: half of it would be ordered, the rest left over.
         with claim_cart("checkout"), plan_ops.changing_cart():  # an order empties it
             async with client.one_slot("checkout") as picnic:
-                return await place_order(picnic)
+                return await place_order(picnic, expected=body)
+    except CartChangedError as e:
+        raise HTTPException(status_code=409, detail={"error": str(e), "code": "cart_changed"})
     except PicnicCheckoutError as e:
         # MOV not met / 3DS required / refused by Picnic → actionable client error.
         # The message is already user-facing German; surface it via "error" so the
@@ -508,7 +515,14 @@ async def get_current_offers(
 
 
 
-# ── Product detail ────────────────────────────────────────────────────────────
+# ── Products ──────────────────────────────────────────────────────────────────
+
+@router.post("/stock", response_model=dict[str, int])
+async def get_stock(body: StockRequest, db: AsyncSession = Depends(get_db)):
+    """Packs in the house by picnic_id, for those that are there. Never asks Picnic."""
+    stock, _barcodes = await stock_by_picnic_id(db, body.picnic_ids)
+    return stock
+
 
 @router.get("/products/{picnic_id}", response_model=ProductDetailResponse)
 async def get_product_detail(
@@ -517,7 +531,6 @@ async def get_product_detail(
     client: PicnicClientProtocol = Depends(page_picnic),
     _: None = Depends(_require_enabled),
 ):
-    from app.models.inventory import InventoryItem
     from app.models.tracked_product import TrackedProduct
 
     try:
@@ -542,16 +555,8 @@ async def get_product_detail(
     except Exception:
         pass
 
-    # Check inventory via EAN match
-    inventory_quantity = 0
+    stock, _barcodes = await stock_by_picnic_id(db, [picnic_id])
     cached = await get_product(db, picnic_id)
-    if cached and cached.ean:
-        result = await db.execute(
-            select(InventoryItem.quantity).where(InventoryItem.barcode == cached.ean)
-        )
-        row = result.scalar_one_or_none()
-        if row is not None:
-            inventory_quantity = row
 
     # Check subscription
     is_subscribed = False
@@ -583,7 +588,7 @@ async def get_product_detail(
         description=article.get("description"),
         in_cart=cart_quantities.get(picnic_id, 0),
         on_order=on_order,
-        inventory_quantity=inventory_quantity,
+        inventory_quantity=stock.get(picnic_id, 0),
         is_subscribed=is_subscribed,
         bundles=bundles,
     )

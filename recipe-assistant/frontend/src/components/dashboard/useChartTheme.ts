@@ -10,6 +10,7 @@ export function useChartTheme() {
   return {
     tickFill: theme.palette.text.secondary,
     lineStroke: theme.palette.divider,
+    warnStroke: theme.palette.error.main,
     tooltip: {
       contentStyle: {
         backgroundColor: theme.palette.background.paper,

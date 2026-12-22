@@ -10,7 +10,9 @@ from datetime import timedelta
 
 # --- One answer (turn) ---
 
-#: Model rounds per answer; the last one runs without tools.
+#: Requests to Claude per answer, one repeated for unreadable tool input included.
+#: Before the last but one, or once OUTPUT_BUDGET or SOFT_LIMIT_S is exceeded, Claude
+#: is told that one round with tools is left; the round after that has none.
 MAX_ROUNDS = 12
 #: Picnic searches per answer.
 MAX_SEARCHES_PER_TURN = 8
@@ -37,16 +39,22 @@ CART_LOCK_WAIT_S = 120
 MAX_PICNIC_READS_PER_TURN = 10
 #: SQL queries per answer.
 MAX_SELECTS_PER_TURN = 20
-#: Output tokens per answer; once reached, the next round is the last.
+#: Output tokens per answer.
 OUTPUT_BUDGET = 80_000
-#: Wall clock per answer: soft makes the next round the last, hard cancels.
-SOFT_LIMIT_S = 240
-HARD_LIMIT_S = 420
+#: Wall clock per answer; the hard limit ends it at once, as the stop button does.
+SOFT_LIMIT_S = 300
+HARD_LIMIT_S = 480
 #: Per model request.
 MAX_TOKENS = 32_000
 EFFORT = "high"
 #: Answers running at once, over all threads (one per thread).
 MAX_RUNNING_TURNS = 2
+
+# --- Questions ---
+
+MAX_QUESTION_CHARS = 4000
+#: Of the name Home Assistant sends along.
+MAX_AUTHOR_CHARS = 60
 
 # --- Long threads ---
 
@@ -128,6 +136,8 @@ SQL_MAX_ROW_BYTES = 100_000
 
 #: How long the hub keeps a finished turn's events for reconnecting pages.
 HUB_KEEP_S = 600
+#: A comment in a quiet stream, before somebody on the way takes it for dead.
+PING_S = 15
 
 # --- Prices (USD per million tokens) ---
 

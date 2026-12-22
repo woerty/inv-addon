@@ -3,10 +3,10 @@
 ![Recipe Assistant](https://img.shields.io/badge/Recipe%20Assistant-v1.0-blue)
 
 ## 📌 Überblick
-**Recipe Assistant** ist ein **Home Assistant Add-on**, das eine OpenAI-basierte **Rezept- und Chat-Funktion** bietet.  
+**Recipe Assistant** ist ein **Home Assistant Add-on**, das Vorrat, Wochenplan und Picnic-Einkauf verwaltet und einen **Assistenten mit Claude** mitbringt.  
 Das Add-on enthält:
 - 📝 **Kochvorschläge basierend auf deinem Inventar**
-- 💬 **Chat-Assistent für individuelle Fragen**
+- 💬 **Assistent: Fragen zu Vorrat, Wochenplan, Picnic und Katzen, mit Vorschlägen zum Antippen**
 - 🖼 **Generierung von Rezeptbildern (optional)**
 - 🔗 **Direkte Integration in Home Assistant mit Webinterface**
 
@@ -151,9 +151,12 @@ sqlite3 /data/inventory.db < /data/backup.sql
 - Aktiviere oder deaktiviere den **"Bilder generieren"**-Schalter
 - Falls aktiviert, wird ein passendes Rezeptbild erstellt
 
-3️⃣ **Chat-Assistent nutzen**
-- Stelle Fragen zur Rezept-Zubereitung oder Ernährung
-- Der Assistent kann direkt auf deine Zutaten zugreifen
+3️⃣ **Den Assistenten fragen**
+- Menüpunkt „Assistent“, auf dem Handy unter „Mehr“; auf „Heute“ führt eine Zeile dorthin. Braucht den Anthropic-API-Schlüssel aus der Konfiguration, jede Antwort kostet etwas (der ungefähre Betrag steht darunter)
+- Er kennt Vorrat und Verbrauch, Wochenplan und Gerichte, Nachkauf-Regeln, Katzenfutter, den Picnic-Korb und die Bestellungen: „Was kommt heute, was muss in den Kühlschrank?“, „Was müssen wir bald aufbrauchen?“, „Mach die Picnic-Bestellung fertig.“
+- Von sich aus ändert er nichts. Was er vorschlägt, kommt als Karte (Warenkorb, Wochenplan, Bestand oder Nachkauf-Regel) und geschieht erst, wenn du sie antippst; „Verwerfen“ legt sie weg
+- Die Karte für den Warenkorb sagt, was Picnic gerade nicht liefern kann und was schon im Korb liegt. Bestellen kann er nicht, das machst du danach selbst
+- Die Antwort läuft weiter, wenn du die Seite verlässt. Gespräche bleiben gespeichert, bis du sie löschst
 
 4️⃣ **Katzen füttern eintragen**
 - Menüpunkt „Katzen“: Futtersorte und Menge antippen, fertig

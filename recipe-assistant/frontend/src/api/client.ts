@@ -1,8 +1,8 @@
 import type {
+  ActivityEntry,
   InventoryItem,
   StorageLocation,
   Recipe,
-  ChatMessage,
   Person,
   CatFood,
   CatFeeding,
@@ -17,7 +17,8 @@ import type {
   Cart,
   DeliverySlotsResponse,
   OrderPlacedResult,
-  PendingOrdersResponse,
+  OrderShown,
+  RecentOrdersResponse,
   OffersResponse,
   ProductDetail,
   TrackedProduct,
@@ -41,41 +42,24 @@ import type {
   GroomerRunResponse,
   GroomLogEntry,
   GroomLogAction,
+  AssistantStatus,
+  ThreadSummary,
+  ThreadDetail,
+  ProposalCard,
 } from "../types";
+import { GenericError, ReasonedError } from "../utils/format";
 
 const basePath = new URL(document.baseURI).pathname.replace(/\/$/, "");
 const BASE = `${basePath}/api`;
 
-/** What request() throws. */
-export class RequestError extends Error {
-  /** The add-on's HTTP status; null when it gave no answer: whether it did what
-   *  it was asked, nobody knows. */
-  status: number | null;
-
-  constructor(message: string, status: number | null) {
-    super(message);
-    this.status = status;
-  }
-}
-
-/** Codes the add-on sends where people should read a sentence. */
-const SENTENCES: Record<string, string> = {
-  picnic_not_configured: "Picnic ist nicht eingerichtet.",
-  picnic_reauth_required: "Picnic ist nicht angemeldet. Bitte auf der Picnic-Seite neu anmelden.",
-};
-
-async function request<T>(
-  path: string,
-  options?: RequestInit
-): Promise<T> {
+/** The answer to a request that went well; else an Error with the backend's
+ *  reason, or a GenericError when there is none. */
+async function send(path: string, options?: RequestInit): Promise<Response> {
   let response: Response;
   try {
-    response = await fetch(`${BASE}${path}`, {
-      headers: { "Content-Type": "application/json" },
-      ...options,
-    });
-  } catch (e) {
-    throw new RequestError(`Netzwerkfehler: Server nicht erreichbar (${path})`, null);
+    response = await fetch(`${BASE}${path}`, options);
+  } catch {
+    throw new GenericError("Der Server ist nicht erreichbar.");
   }
   if (!response.ok) {
     const error = await response.json().catch(() => null);
@@ -88,17 +72,19 @@ async function request<T>(
       // Prefer a known "error" token, otherwise fall back to JSON.
       detail = rawDetail.error || rawDetail.message || JSON.stringify(rawDetail);
     } else {
-      detail = `HTTP ${response.status}: ${response.statusText}`;
+      throw new GenericError(`Der Server meldet einen Fehler (HTTP ${response.status}).`);
     }
-    // Home Assistant stands in between: its gateway errors come without a detail.
-    const unanswered = !rawDetail && [502, 503, 504].includes(response.status);
-    throw new RequestError(SENTENCES[detail] ?? detail, unanswered ? null : response.status);
+    throw new ReasonedError(detail, response.status, rawDetail?.code);
   }
-  try {
-    return await response.json();
-  } catch (e) {
-    throw new RequestError(`Netzwerkfehler: Antwort abgebrochen (${path})`, null);
-  }
+  return response;
+}
+
+async function request<T>(path: string, options?: RequestInit): Promise<T> {
+  const response = await send(path, {
+    headers: { "Content-Type": "application/json" },
+    ...options,
+  });
+  return response.json();
 }
 
 // Inventory
@@ -128,9 +114,15 @@ export const removeItemByBarcode = (barcode: string) =>
   });
 
 export const updateItem = (barcode: string, data: {
+  name?: string;
+  category?: string;
   quantity?: number;
+  /** The amount on the screen when `quantity` was chosen: if the stock is
+   *  another by now, nothing is changed (409 `quantity_changed`). */
+  seen_quantity?: number;
   storage_location?: string;
-  expiration_date?: string;
+  /** null takes the date away. */
+  expiration_date?: string | null;
   include_in_sheet?: boolean;
 }) =>
   request<{ message: string }>(`/inventory/${barcode}`, {
@@ -164,22 +156,14 @@ export const backfillImages = () =>
   request<{ message: string; updated: number; diagnostics?: Record<string, number> }>("/inventory/backfill-images", { method: "POST" });
 
 export const exportData = async (): Promise<Blob> => {
-  const response = await fetch(`${BASE}/inventory/export`);
-  if (!response.ok) throw new Error("Export fehlgeschlagen");
+  const response = await send("/inventory/export");
   return response.blob();
 };
 
 export const importData = async (file: File): Promise<{ message: string }> => {
   const formData = new FormData();
   formData.append("file", file);
-  const response = await fetch(`${BASE}/inventory/import`, {
-    method: "POST",
-    body: formData,
-  });
-  if (!response.ok) {
-    const error = await response.json().catch(() => null);
-    throw new Error(error?.detail || "Import fehlgeschlagen");
-  }
+  const response = await send("/inventory/import", { method: "POST", body: formData });
   return response.json();
 };
 
@@ -221,8 +205,10 @@ export const getCatsStatus = () => request<CatsStatus>("/cats/status");
 export const getCatFeedings = (limit = 100) =>
   request<CatFeeding[]>(`/cats/feedings?limit=${limit}`);
 
-export const createCatFeeding = (data: { food_id: number; amount: number; fed_at?: string }) =>
-  request<CatFeeding>("/cats/feedings", { method: "POST", body: JSON.stringify(data) });
+export const createCatFeeding = (
+  data: { food_id: number; amount: number; fed_at?: string },
+  signal?: AbortSignal
+) => request<CatFeeding>("/cats/feedings", { method: "POST", body: JSON.stringify(data), signal });
 
 export const deleteCatFeeding = (id: number) =>
   request<{ message: string }>(`/cats/feedings/${id}`, { method: "DELETE" });
@@ -238,11 +224,12 @@ export const updateCatFood = (id: number, data: CatFoodInput) =>
 export const deleteCatFood = (id: number) =>
   request<{ message: string }>(`/cats/foods/${id}`, { method: "DELETE" });
 
-// Assistant
-export const getRecipeSuggestions = (personIds?: number[]) => {
-  const params = personIds?.length ? `?person_ids=${personIds.join(",")}` : "";
-  return request<{ recipes: Recipe[] }>(`/assistant/recipes${params}`);
-};
+// Recipe ideas. Each call is a paid request to Claude, hence no GET.
+export const getRecipeSuggestions = (personIds: number[] = []) =>
+  request<{ recipes: Recipe[] }>("/assistant/recipes", {
+    method: "POST",
+    body: JSON.stringify({ person_ids: personIds }),
+  });
 
 export const generateRecipeImage = (name: string) =>
   request<{ image_url: string | null }>("/assistant/recipe-image", {
@@ -250,19 +237,40 @@ export const generateRecipeImage = (name: string) =>
     body: JSON.stringify({ name, generate_image: true }),
   });
 
-export const sendChatMessage = (message: string, sessionId: string, useIngredients: boolean) =>
-  request<{ response: string; session_id: string }>("/assistant/chat", {
+// Assistant (the conversations)
+export const getAssistantStatus = () => request<AssistantStatus>("/assistant/status");
+
+/** Newest first. */
+export const listThreads = () => request<ThreadSummary[]>("/assistant/threads");
+
+export const createThread = () => request<{ id: number }>("/assistant/threads", { method: "POST" });
+
+export const getThread = (id: number) => request<ThreadDetail>(`/assistant/threads/${id}`);
+
+export const deleteThread = async (id: number): Promise<void> => {
+  await send(`/assistant/threads/${id}`, { method: "DELETE" });
+};
+
+export const askAssistant = (threadId: number, text: string) =>
+  request<{ turn_id: number }>(`/assistant/threads/${threadId}/messages`, {
     method: "POST",
-    body: JSON.stringify({ message, session_id: sessionId, use_ingredients: useIngredients }),
+    body: JSON.stringify({ text }),
   });
 
-export const clearChat = (sessionId: string) =>
-  request<{ message: string }>(`/assistant/chat/clear/${sessionId}`, { method: "POST" });
+/** The answer as it comes, for an EventSource; from after the event `after`. */
+export const turnEventsUrl = (turnId: number, after = 0): string =>
+  `${BASE}/assistant/turns/${turnId}/events?after=${after}`;
 
-export const getChatHistory = (sessionId: string) =>
-  request<{ messages: ChatMessage[]; session_id: string }>(
-    `/assistant/chat/history/${sessionId}`
-  );
+/** Answers once the answer has ended. */
+export const stopTurn = (turnId: number) =>
+  request<{ stopped: boolean }>(`/assistant/turns/${turnId}/stop`, { method: "POST" });
+
+/** Carries the card out. A cart card comes back `running` and is filled in the background. */
+export const applyProposal = (id: number) =>
+  request<ProposalCard>(`/assistant/proposals/${id}/apply`, { method: "POST" });
+
+export const dismissProposal = (id: number) =>
+  request<ProposalCard>(`/assistant/proposals/${id}/dismiss`, { method: "POST" });
 
 // Picnic
 export const getPicnicStatus = () =>
@@ -307,11 +315,27 @@ export const setDeliverySlot = (slot_id: string) =>
     body: JSON.stringify({ slot_id }),
   });
 
-export const checkout = () =>
-  request<OrderPlacedResult>("/picnic/cart/checkout", { method: "POST" });
+/** Orders the cart, if it still is what `shown` says. */
+export const checkout = (shown: OrderShown) =>
+  request<OrderPlacedResult>("/picnic/cart/checkout", {
+    method: "POST",
+    body: JSON.stringify(shown),
+  });
 
+/** The orders on their way, the soonest first. */
 export const getPendingOrders = () =>
-  request<PendingOrdersResponse>("/picnic/orders/pending");
+  request<RecentOrdersResponse>("/picnic/orders/recent?completed=0");
+
+/** Those, then the last `count` delivered ones. */
+export const getRecentOrders = (count: number) =>
+  request<RecentOrdersResponse>(`/picnic/orders/recent?completed=${count}`);
+
+/** Packs in the house by picnic_id; what is not there is left out. */
+export const getPicnicStock = (picnic_ids: string[]) =>
+  request<Record<string, number>>("/picnic/stock", {
+    method: "POST",
+    body: JSON.stringify({ picnic_ids }),
+  });
 
 export const getProductDetail = (picnicId: string) =>
   request<ProductDetail>(`/picnic/products/${encodeURIComponent(picnicId)}`);
@@ -385,6 +409,10 @@ export const promoteTrackedProductBarcode = (
 export const getDashboardSummary = (days: number = 30) =>
   request<DashboardSummary>(`/dashboard/summary?days=${days}`);
 
+/** The latest changes to the stock, the newest first. */
+export const getActivity = (limit: number = 200) =>
+  request<ActivityEntry[]>(`/dashboard/activity?limit=${limit}`);
+
 export const getDashboardProductDetail = (barcode: string, days: number = 30) =>
   request<DashboardProductDetail>(`/dashboard/product/${encodeURIComponent(barcode)}?days=${days}`);
 
@@ -438,9 +466,10 @@ export const discardProposals = (start: string, end: string, ids?: number[]) =>
     body: JSON.stringify({ start, end, ids }),
   });
 
-export const getNeeds = (start: string, end: string, includeProposed: boolean) =>
+/** `fresh`: count with the cart as Picnic has it now, not as it was up to a minute ago. */
+export const getNeeds = (start: string, end: string, includeProposed: boolean, fresh: boolean) =>
   request<NeedsResponse>(
-    `/planner/needs?start=${start}&end=${end}&include_proposed=${includeProposed}`
+    `/planner/needs?start=${start}&end=${end}&include_proposed=${includeProposed}&fresh=${fresh}`
   );
 
 export const needsToCart = (items: { picnic_id: string; count: number }[]) =>

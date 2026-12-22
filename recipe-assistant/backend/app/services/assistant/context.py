@@ -1,10 +1,13 @@
-"""What every assistant tool gets: the turn's context, its budget, and ToolError."""
+"""What every assistant tool gets: the turn's context, its budget, ToolError; and what
+the loop and the tools share."""
 
 from __future__ import annotations
 
-from collections.abc import Callable
+import asyncio
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
+from functools import wraps
 from typing import TYPE_CHECKING, Literal
 
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
@@ -22,6 +25,34 @@ if TYPE_CHECKING:
 class ToolError(Exception):
     """A tool could not do what was asked. Its text is one German sentence,
     returned to Claude as the tool result (marked as an error)."""
+
+
+def utc_now() -> datetime:
+    """Naive, as in the database."""
+    return datetime.now(UTC).replace(tzinfo=None)
+
+
+def storable(text: str) -> str:
+    """The text without what Postgres and the API refuse: NUL, and halves of
+    surrogate pairs (which become a question mark)."""
+    return text.replace("\0", "").encode("utf-8", "replace").decode("utf-8")
+
+
+def whole(write: Callable[..., Awaitable[None]]) -> Callable[..., Awaitable[None]]:
+    """For what writes to the database: a stop that comes meanwhile is raised when it is
+    through. Else the end of a turn could be lost, or nobody would know what is saved."""
+    @wraps(write)
+    async def to_its_end(*args, **kwargs) -> None:
+        task, stop = asyncio.ensure_future(write(*args, **kwargs)), None
+        while not task.done():
+            try:
+                await asyncio.wait([task])
+            except asyncio.CancelledError as exc:
+                stop = exc
+        if stop is not None:
+            raise stop from task.exception()
+        task.result()  # raises what went wrong
+    return to_its_end
 
 
 @dataclass

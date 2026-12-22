@@ -85,14 +85,11 @@ async def parse_pending_orders(
 async def parse_recent_orders(
     client: PicnicClientProtocol,
     completed: int = 2,
-    *,
-    keep_unread: bool = False,
 ) -> RecentOrdersResponse:
     """Upcoming deliveries (soonest first), then the newest `completed` delivered ones.
 
     Cancelled deliveries are left out. One get_delivery call per order returned.
-    An order Picnic gives no details of is left out as well, or with `keep_unread`
-    returned with `details_read` False.
+    An order Picnic gives no details of has its times, no items and `total_items` None.
     """
     summaries = await client.get_deliveries()
     pending = sorted((s for s in summaries if _is_pending(s)), key=_slot_sort_key)
@@ -101,14 +98,10 @@ async def parse_recent_orders(
         key=_slot_sort_key,
         reverse=True,
     )[:completed]
-    return RecentOrdersResponse(
-        orders=await _build_orders(client, pending + delivered, keep_unread=keep_unread)
-    )
+    return RecentOrdersResponse(orders=await _build_orders(client, pending + delivered))
 
 
-async def _build_orders(
-    client: PicnicClientProtocol, summaries: list[dict], *, keep_unread: bool = False
-) -> list[PendingOrder]:
+async def _build_orders(client: PicnicClientProtocol, summaries: list[dict]) -> list[PendingOrder]:
     orders: list[PendingOrder] = []
     for summary in summaries:
         # Picnic's /deliveries/summary returns "delivery_id" (fall back to "id"
@@ -117,18 +110,16 @@ async def _build_orders(
         if not delivery_id:
             log.warning("Delivery summary without id, skipping: %s", summary)
             continue
+        articles_known = True
         try:
             detail = await client.get_delivery(delivery_id)
         except NoSlot:
             raise  # nobody waits for the rest either, and half of the orders is no answer
         except Exception:
-            log.warning("Failed to fetch delivery %s, skipping", delivery_id)
-            if keep_unread:
-                orders.append(PendingOrder(
-                    delivery_id=delivery_id, status=summary.get("status", "UNKNOWN"), total_items=0,
-                    items=[], details_read=False, **delivery_times(summary, {}),
-                ))
-            continue
+            # It is on its way all the same: left out, it would look delivered.
+            # The summary has its times, but not its articles.
+            log.warning("Failed to fetch delivery %s, only its summary is known", delivery_id)
+            detail, articles_known = summary, False
 
         flat_items = _flatten_delivery_items(detail)
         # Picnic returns one order line per unit for some products, so the same
@@ -170,7 +161,7 @@ async def _build_orders(
                 status=summary.get("status", "UNKNOWN"),
                 delivery_time=_parse_delivery_time(detail),
                 delivery_time_end=_parse_delivery_end(detail),
-                total_items=sum(i.quantity for i in items),
+                total_items=sum(i.quantity for i in items) if articles_known else None,
                 total_price_cents=total_price_cents,
                 items=items,
                 **delivery_times(summary, detail),

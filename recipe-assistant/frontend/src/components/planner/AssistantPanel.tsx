@@ -1,17 +1,20 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef } from "react";
 import {
   Box,
+  Button,
   Chip,
   CircularProgress,
   IconButton,
   TextField,
   Typography,
 } from "@mui/material";
+import { alpha } from "@mui/material/styles";
 import AutoAwesomeIcon from "@mui/icons-material/AutoAwesome";
 import CloseIcon from "@mui/icons-material/Close";
 import SendIcon from "@mui/icons-material/Send";
 import { askPlanner } from "../../api/client";
-import { errorText } from "./plannerUtils";
+import { createKeptState } from "../../hooks/keptState";
+import { errorText } from "../../utils/format";
 
 export interface PlannerTurn {
   role: "user" | "assistant";
@@ -20,6 +23,10 @@ export interface PlannerTurn {
   outcome?: string;
   failed?: boolean;
 }
+
+/** The wish being typed is still there when the panel or the page was left. */
+const keptWish = createKeptState("");
+const setText = (text: string) => keptWish.set(() => text);
 
 const STARTERS = [
   "Plane die Abendessen für die ganze Woche.",
@@ -46,20 +53,23 @@ const AssistantPanel = ({
   rangeLabel,
   turns,
   onTurns,
+  onAnswered,
   onClose,
-  onPlanChanged,
 }: {
   start: string;
   end: string;
   rangeLabel: string;
-  /** Kept by the page, so closing the panel doesn't lose the conversation. */
+  /** Kept outside: closing the panel or leaving the page loses nothing. */
   turns: PlannerTurn[];
   onTurns: (update: (turns: PlannerTurn[]) => PlannerTurn[]) => void;
+  /** The plan may be another one now, also when the conversation was cleared. */
+  onAnswered: () => void;
   onClose: () => void;
-  onPlanChanged: () => void;
 }) => {
-  const [text, setText] = useState("");
-  const [busy, setBusy] = useState(false);
+  const text = keptWish.use();
+  // A wish without its answer yet; also one sent before the page was left.
+  const last = turns[turns.length - 1];
+  const busy = last?.role === "user" && !last.failed;
   const bottom = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -71,29 +81,25 @@ const AssistantPanel = ({
     if (!wish || busy) return;
     // What went wrong earlier is not part of the conversation Claude sees.
     const history = turns.filter((t) => !t.failed).map(({ role, content }) => ({ role, content }));
-    onTurns((t) => [...t, { role: "user", content: wish }]);
+    const asked: PlannerTurn = { role: "user", content: wish };
+    onTurns((t) => [...t, asked]);
     setText("");
-    setBusy(true);
+    // The answer belongs to its wish; the conversation may have been cleared
+    // (another week) while Claude was thinking.
+    const answered = (...replies: PlannerTurn[]) =>
+      onTurns((t) => (t[t.length - 1] === asked ? [...t.slice(0, -1), ...replies] : t));
     try {
       const answer = await askPlanner(start, end, wish, history);
-      onTurns((t) => [
-        ...t,
-        {
-          role: "assistant",
-          content: answer.reply,
-          outcome: outcomeText(answer.added, answer.removed, answer.new_dishes, answer.skipped),
-        },
-      ]);
-      if (answer.added || answer.removed) onPlanChanged();
+      answered(asked, {
+        role: "assistant",
+        content: answer.reply,
+        outcome: outcomeText(answer.added, answer.removed, answer.new_dishes, answer.skipped),
+      });
     } catch (e) {
       // Drop the wish from what is sent next time, too: it got no answer.
-      onTurns((t) => [
-        ...t.slice(0, -1),
-        { role: "user", content: wish, failed: true },
-        { role: "assistant", content: errorText(e), failed: true },
-      ]);
+      answered({ ...asked, failed: true }, { role: "assistant", content: errorText(e), failed: true });
     } finally {
-      setBusy(false);
+      onAnswered();
     }
   };
 
@@ -109,7 +115,12 @@ const AssistantPanel = ({
             {rangeLabel}
           </Typography>
         </Box>
-        <IconButton onClick={onClose} aria-label="Schließen">
+        {turns.length > 0 && (
+          <Button size="small" onClick={() => onTurns(() => [])} disabled={busy} sx={{ minHeight: 44 }}>
+            Neu beginnen
+          </Button>
+        )}
+        <IconButton onClick={onClose} aria-label="Schließen" sx={{ width: 44, height: 44 }}>
           <CloseIcon />
         </IconButton>
       </Box>
@@ -130,7 +141,7 @@ const AssistantPanel = ({
                   variant="outlined"
                   onClick={() => send(starter)}
                   disabled={busy}
-                  sx={{ height: "auto", py: 0.5, "& .MuiChip-label": { whiteSpace: "normal" } }}
+                  sx={{ height: "auto", minHeight: 44, py: 0.5, "& .MuiChip-label": { whiteSpace: "normal" } }}
                 />
               ))}
             </Box>
@@ -147,11 +158,12 @@ const AssistantPanel = ({
                 px: 1.25,
                 py: 0.75,
                 borderRadius: 2,
-                bgcolor: turn.failed
-                  ? "rgba(219, 68, 55, 0.18)"
-                  : turn.role === "user"
-                    ? "primary.dark"
-                    : "#2a2a2a",
+                bgcolor: (theme) =>
+                  turn.failed
+                    ? alpha(theme.palette.error.main, 0.18)
+                    : turn.role === "user"
+                      ? theme.palette.primary.dark
+                      : theme.palette.background.tile,
                 opacity: turn.failed && turn.role === "user" ? 0.6 : 1,
               }}
             >
@@ -198,7 +210,13 @@ const AssistantPanel = ({
           maxRows={5}
           fullWidth
         />
-        <IconButton color="primary" onClick={() => send(text)} disabled={busy || !text.trim()} aria-label="Senden">
+        <IconButton
+          color="primary"
+          onClick={() => send(text)}
+          disabled={busy || !text.trim()}
+          aria-label="Senden"
+          sx={{ width: 44, height: 44 }}
+        >
           <SendIcon />
         </IconButton>
       </Box>

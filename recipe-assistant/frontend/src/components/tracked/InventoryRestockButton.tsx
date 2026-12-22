@@ -10,8 +10,8 @@ type Props = {
 const InventoryRestockButton = ({ tracked, onClick }: Props) => {
   if (!tracked) {
     return (
-      <Tooltip title="Nachbestellungs-Regel anlegen">
-        <IconButton size="small" onClick={onClick}>
+      <Tooltip title="Nachkauf einrichten">
+        <IconButton onClick={onClick} aria-label="Nachkauf einrichten" sx={{ width: 44, height: 44 }}>
           <AddAlertIcon fontSize="small" color="disabled" />
         </IconButton>
       </Tooltip>
@@ -23,7 +23,7 @@ const InventoryRestockButton = ({ tracked, onClick }: Props) => {
 
   return (
     <Tooltip
-      title={`Nachbestellen bei < ${tracked.min_quantity}, auffüllen auf ${tracked.target_quantity}`}
+      title={`Nachkaufen, sobald weniger als ${tracked.min_quantity} da sind, auffüllen auf ${tracked.target_quantity}`}
     >
       <Chip
         label={label}
@@ -31,6 +31,8 @@ const InventoryRestockButton = ({ tracked, onClick }: Props) => {
         size="small"
         onClick={onClick}
         clickable
+        // Drawn 24 px high, 44 px to tap.
+        sx={{ "&::after": { content: '""', position: "absolute", inset: "-10px 0" } }}
       />
     </Tooltip>
   );

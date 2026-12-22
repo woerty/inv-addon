@@ -4,11 +4,7 @@ import {
   Button,
   Checkbox,
   Chip,
-  CircularProgress,
-  Dialog,
-  DialogActions,
-  DialogContent,
-  DialogTitle,
+  FormControlLabel,
   IconButton,
   TextField,
   Tooltip,
@@ -17,14 +13,19 @@ import {
 import AddIcon from "@mui/icons-material/Add";
 import DeleteIcon from "@mui/icons-material/Delete";
 import EditIcon from "@mui/icons-material/Edit";
+import LinkOffIcon from "@mui/icons-material/LinkOff";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { createDish, deleteDish, getDish, updateDish } from "../../api/client";
 import { useGroomerReady } from "../../hooks/useGroomer";
 import type { Dish, DishIngredientInput, DishInput, LinkState } from "../../types";
+import { errorText, formatFraction } from "../../utils/format";
+import { useConfirm } from "../common/ConfirmProvider";
+import LoadingState from "../common/LoadingState";
+import { useUnsavedChanges } from "../layout/LeaveGuard";
 import { useNotification } from "../NotificationProvider";
 import LinkDialog from "./LinkDialog";
-import { errorText, fmtPacks } from "./plannerUtils";
+import PlannerDialog from "./PlannerDialog";
 
 const EMPTY: DishInput = { name: "", description: "", instructions: "", servings: 2, ingredients: [] };
 
@@ -80,6 +81,188 @@ const LinkStateChip = ({ state, ready }: { state?: LinkState; ready: boolean }) 
   );
 };
 
+const portionsText = (n: number) => `${Number.isFinite(n) ? n : "?"} ${n === 1 ? "Portion" : "Portionen"}`;
+
+/** How often the pack goes in, and which one. */
+const productText = (item: DishIngredientInput) =>
+  `${formatFraction(item.packs)} × ${item.picnic_name ?? item.picnic_id}`;
+
+/** The dish to read: what goes in, how it is cooked. */
+const DishText = ({ dish, groomerReady }: { dish: Dish; groomerReady: boolean }) => (
+  <>
+    {dish.description && (
+      <Typography color="text.secondary" sx={{ overflowWrap: "anywhere", mb: 2 }}>
+        {dish.description}
+      </Typography>
+    )}
+    <Typography variant="subtitle2" color="text.secondary" sx={{ mb: 0.5 }}>
+      Zutaten für {portionsText(dish.servings)}
+    </Typography>
+    {dish.ingredients.length === 0 && (
+      <Typography variant="body2" color="text.secondary">
+        Keine eingetragen.
+      </Typography>
+    )}
+    {dish.ingredients.map((item, index) => (
+      <Box
+        key={item.id}
+        sx={{
+          display: "grid",
+          gridTemplateColumns: { xs: "84px minmax(0, 1fr)", sm: "110px minmax(0, 1fr) minmax(0, 1fr)" },
+          columnGap: 1.5,
+          alignItems: "baseline",
+          py: 0.75,
+          ...(index > 0 && { borderTop: 1, borderColor: "divider" }),
+        }}
+      >
+        <Typography variant="body2" color="text.secondary" sx={{ overflowWrap: "anywhere" }}>
+          {item.amount}
+        </Typography>
+        <Typography variant="body2" sx={{ fontWeight: 600, overflowWrap: "anywhere", hyphens: "auto" }}>
+          {item.name}
+        </Typography>
+        {/* Under the name on a phone. */}
+        <Box sx={{ gridColumn: { xs: 2, sm: "auto" }, display: "flex", flexWrap: "wrap", alignItems: "center", columnGap: 1 }}>
+          <Typography
+            variant="caption"
+            color={item.staple || item.picnic_id ? "text.secondary" : "warning.main"}
+            sx={{ minWidth: 0, overflowWrap: "anywhere" }}
+          >
+            {item.staple ? "Grundzutat" : item.picnic_id ? productText(item) : "kein Picnic-Produkt"}
+          </Typography>
+          {!item.staple && <LinkStateChip state={item.link_state} ready={groomerReady} />}
+        </Box>
+      </Box>
+    ))}
+    {dish.instructions && (
+      <>
+        <Typography variant="subtitle2" color="text.secondary" sx={{ mt: 2.5 }}>
+          Zubereitung
+        </Typography>
+        <Box sx={{ overflowWrap: "anywhere", "& p, & li": { fontSize: "0.95rem" }, "& ol, & ul": { pl: 3 } }}>
+          <ReactMarkdown remarkPlugins={[remarkGfm]}>{dish.instructions}</ReactMarkdown>
+        </Box>
+      </>
+    )}
+  </>
+);
+
+/** One ingredient of the form: two lines on a phone, one on anything wider. */
+const IngredientFields = ({
+  item,
+  groomerReady,
+  onChange,
+  onLink,
+  onRemove,
+}: {
+  item: DishIngredientInput;
+  groomerReady: boolean;
+  onChange: (patch: Partial<DishIngredientInput>) => void;
+  /** Choose its Picnic product. */
+  onLink: () => void;
+  onRemove: () => void;
+}) => (
+  <Box
+    sx={{
+      display: "grid",
+      gridTemplateColumns: {
+        xs: "124px minmax(0, 1fr) 100px 44px",
+        md: "minmax(0, 5fr) 110px 128px minmax(0, 6fr) 44px",
+      },
+      gridTemplateAreas: {
+        xs: '"name name amount remove" "staple product product product"',
+        md: '"name amount staple product remove"',
+      },
+      columnGap: 1,
+      rowGap: 0.5,
+      alignItems: "center",
+      pb: { xs: 1, md: 0.5 },
+      mb: { xs: 2, md: 1 },
+      borderBottom: 1,
+      borderColor: "divider",
+      borderBottomWidth: { md: 0 },
+    }}
+  >
+    <TextField
+      size="small"
+      label="Zutat"
+      value={item.name}
+      onChange={(e) => onChange(renamed(item, e.target.value))}
+      sx={{ gridArea: "name" }}
+      slotProps={{ input: { sx: { minHeight: 44 } } }}
+    />
+    <TextField
+      size="small"
+      label="Menge"
+      value={item.amount}
+      onChange={(e) => onChange(withAmount(item, e.target.value))}
+      sx={{ gridArea: "amount" }}
+      slotProps={{ input: { sx: { minHeight: 44 } } }}
+    />
+    <Tooltip title="Ist ohnehin im Haus und wird nicht eingekauft">
+      <FormControlLabel
+        control={<Checkbox size="small" checked={item.staple} />}
+        label="Grundzutat"
+        onChange={(_, checked) =>
+          // "none" came with being a staple: an ingredient to buy is looked at anew.
+          onChange(
+            !checked && item.link_state === "none" ? { staple: false, link_state: undefined } : { staple: checked }
+          )
+        }
+        sx={{ gridArea: "staple", minHeight: 44, mr: 0, "& .MuiFormControlLabel-label": { fontSize: "0.8125rem" } }}
+      />
+    </Tooltip>
+    <Box sx={{ gridArea: "product", minWidth: 0, minHeight: 44, display: "flex", alignItems: "center" }}>
+      {!item.staple && (
+        <>
+          <Button
+            color={item.picnic_id ? "inherit" : "warning"}
+            disabled={!item.picnic_id && !item.name.trim()}
+            onClick={onLink}
+            sx={{
+              flex: 1,
+              minWidth: 0,
+              minHeight: 44,
+              px: 1,
+              py: 0.25,
+              display: "flex",
+              flexDirection: "column",
+              alignItems: "flex-start",
+              justifyContent: "center",
+              textAlign: "left",
+              fontSize: "0.8125rem",
+              lineHeight: 1.3,
+              overflowWrap: "anywhere",
+            }}
+          >
+            {item.picnic_id ? productText(item) : "Produkt wählen"}
+            <LinkStateChip state={item.link_state} ready={groomerReady} />
+          </Button>
+          {item.picnic_id && (
+            <Tooltip title="Ohne Picnic-Produkt">
+              <IconButton
+                aria-label={`Picnic-Produkt von ${item.name} entfernen`}
+                // Removed on purpose: "no product", neither copied back nor linked by the groomer.
+                onClick={() => onChange({ picnic_id: null, picnic_name: null, packs: 1, link_state: "none" })}
+                sx={{ width: 44, height: 44, flexShrink: 0 }}
+              >
+                <LinkOffIcon fontSize="small" />
+              </IconButton>
+            </Tooltip>
+          )}
+        </>
+      )}
+    </Box>
+    <IconButton
+      aria-label={`Zutat ${item.name} entfernen`}
+      onClick={onRemove}
+      sx={{ gridArea: "remove", width: 44, height: 44 }}
+    >
+      <DeleteIcon fontSize="small" />
+    </IconButton>
+  </Box>
+);
+
 export type DishDialogTarget =
   | { mode: "new"; initial?: Partial<DishInput> }
   | { mode: "open"; dishId: number };
@@ -99,6 +282,7 @@ const DishDialog = ({
   onDeleted: (dishId: number) => void;
 }) => {
   const { notify } = useNotification();
+  const confirm = useConfirm();
   const groomerReady = useGroomerReady(target !== null);
   const [dish, setDish] = useState<Dish | null>(null);
   const [form, setForm] = useState<DishInput>(EMPTY);
@@ -172,11 +356,38 @@ const DishDialog = ({
     }
   };
 
+  /** What the form starts from: the saved dish, or what a new one was called. */
+  const initial: DishInput = dish ? toInput(dish) : { ...EMPTY, ...(target?.mode === "new" ? target.initial : {}) };
+  const changed = target !== null && editing && JSON.stringify(form) !== JSON.stringify(initial);
+  const unsaved = "Was du eingegeben hast, ist noch nicht gespeichert.";
+  useUnsavedChanges(changed, unsaved);
+  /** Leaves the form, once the person agreed to lose what was typed. */
+  const leaveForm = async (leave: () => void) => {
+    if (changed) {
+      const sure = await confirm({
+        title: "Änderungen verwerfen?",
+        text: unsaved,
+        confirmLabel: "Verwerfen",
+        danger: true,
+      });
+      if (!sure) return;
+    }
+    leave();
+  };
+  const stopEditing = () => {
+    setForm(initial);
+    setEditing(false);
+  };
+
   const remove = async () => {
     if (!dish) return;
-    if (!window.confirm(`„${dish.name}“ löschen? Einträge im Plan bleiben, verlieren aber das Rezept.`)) {
-      return;
-    }
+    const sure = await confirm({
+      title: `„${dish.name}“ löschen?`,
+      text: "Einträge im Plan bleiben, verlieren aber das Rezept.",
+      confirmLabel: "Löschen",
+      danger: true,
+    });
+    if (!sure) return;
     try {
       await deleteDish(dish.id);
       onDeleted(dish.id);
@@ -189,78 +400,47 @@ const DishDialog = ({
   const linked = linking !== null ? form.ingredients[linking] : undefined;
 
   return (
-    <Dialog open={target !== null} onClose={onClose} fullWidth maxWidth="md">
-      <DialogTitle sx={{ display: "flex", alignItems: "center", gap: 1 }}>
-        <Box sx={{ flex: 1 }}>
-          {editing ? (dish ? "Gericht bearbeiten" : "Neues Gericht") : (dish?.name ?? "Gericht")}
-        </Box>
-        {dish?.draft && <Chip size="small" color="secondary" label="Vorschlag der KI" />}
-      </DialogTitle>
-
-      <DialogContent dividers>
-        {loading && (
-          <Box sx={{ display: "flex", justifyContent: "center", py: 4 }}>
-            <CircularProgress />
-          </Box>
-        )}
-
-        {!loading && !editing && dish && (
+    <>
+      <PlannerDialog
+        open={target !== null}
+        title={editing ? (dish ? "Gericht bearbeiten" : "Neues Gericht") : (dish?.name ?? "Gericht")}
+        badge={dish?.draft && <Chip size="small" color="secondary" label="Vorschlag der KI" />}
+        maxWidth="md"
+        // A tap beside the dialog, where the navigation is, must not drop a half written dish.
+        keepOpen={editing}
+        onClose={() => leaveForm(onClose)}
+        actions={
           <>
-            <Typography color="text.secondary" gutterBottom>
-              {[dish.description, `${dish.servings} Portionen`].filter(Boolean).join(" · ")}
-            </Typography>
-            <Typography variant="subtitle2" color="text.secondary" sx={{ mt: 2, mb: 0.5 }}>
-              Zutaten
-            </Typography>
-            {dish.ingredients.length === 0 && (
-              <Typography variant="body2" color="text.secondary">
-                Keine eingetragen.
-              </Typography>
+            {dish && (
+              <Button color="error" onClick={remove} sx={{ mr: "auto" }}>
+                Löschen
+              </Button>
             )}
-            {dish.ingredients.map((item) => (
-              <Box key={item.id} sx={{ display: "flex", gap: 1, alignItems: "baseline", py: 0.25 }}>
-                <Typography variant="body2" sx={{ width: 90, flexShrink: 0 }} color="text.secondary">
-                  {item.amount}
-                </Typography>
-                {/* Product and hint go under the name when the line is too short (phone). */}
-                <Box sx={{ flex: 1, minWidth: 0, display: "flex", flexWrap: "wrap", alignItems: "baseline", columnGap: 1 }}>
-                  <Typography variant="body2" sx={{ flex: "1 1 auto" }}>
-                    {item.name}
-                  </Typography>
-                  <Box sx={{ display: "flex", alignItems: "center", gap: 0.75, minWidth: 0 }}>
-                    <Typography variant="caption" color={item.staple || item.picnic_id ? "text.secondary" : "warning.main"}>
-                      {item.staple
-                        ? "Grundzutat"
-                        : item.picnic_id
-                          ? `${fmtPacks(item.packs)} × ${item.picnic_name ?? item.picnic_id}`
-                          : "kein Picnic-Produkt"}
-                    </Typography>
-                    {!item.staple && <LinkStateChip state={item.link_state} ready={groomerReady} />}
-                  </Box>
-                </Box>
-              </Box>
-            ))}
-            {dish.instructions && (
+            {editing ? (
               <>
-                <Typography variant="subtitle2" color="text.secondary" sx={{ mt: 2 }}>
-                  Zubereitung
-                </Typography>
-                <Box sx={{ "& p, & li": { fontSize: "0.95rem" } }}>
-                  <ReactMarkdown remarkPlugins={[remarkGfm]}>{dish.instructions}</ReactMarkdown>
-                </Box>
+                <Button onClick={() => leaveForm(dish ? stopEditing : onClose)}>Abbrechen</Button>
+                <Button variant="contained" onClick={save} disabled={!valid || saving}>
+                  Speichern
+                </Button>
               </>
+            ) : (
+              <Button variant="outlined" startIcon={<EditIcon />} onClick={() => setEditing(true)} disabled={!dish}>
+                Bearbeiten
+              </Button>
             )}
           </>
-        )}
-
+        }
+      >
+        {loading && <LoadingState />}
+        {!loading && !editing && dish && <DishText dish={dish} groomerReady={groomerReady} />}
         {!loading && editing && (
           <>
-            <Box sx={{ display: "flex", gap: 1.5, flexWrap: "wrap", mt: 0.5 }}>
+            <Box sx={{ display: "flex", gap: 1.5, mt: 1 }}>
               <TextField
                 label="Name"
                 value={form.name}
                 onChange={(e) => setForm((f) => ({ ...f, name: e.target.value }))}
-                sx={{ flex: "1 1 260px" }}
+                sx={{ flex: 1, minWidth: 0 }}
                 autoFocus={!dish}
               />
               <TextField
@@ -268,8 +448,8 @@ const DishDialog = ({
                 type="number"
                 value={Number.isFinite(form.servings) ? form.servings : ""}
                 onChange={(e) => setForm((f) => ({ ...f, servings: parseInt(e.target.value, 10) }))}
-                sx={{ width: 110 }}
-                slotProps={{ htmlInput: { min: 1, max: 50 } }}
+                sx={{ width: 96, flexShrink: 0 }}
+                slotProps={{ htmlInput: { min: 1, max: 50, inputMode: "numeric" } }}
               />
             </Box>
             <TextField
@@ -277,96 +457,37 @@ const DishDialog = ({
               value={form.description}
               onChange={(e) => setForm((f) => ({ ...f, description: e.target.value }))}
               fullWidth
-              sx={{ mt: 1.5 }}
+              multiline
+              sx={{ mt: 2 }}
             />
 
-            <Typography variant="subtitle2" color="text.secondary" sx={{ mt: 2.5, mb: 1 }}>
-              Zutaten für {Number.isFinite(form.servings) ? form.servings : "?"} Portionen
+            <Typography variant="subtitle2" color="text.secondary" sx={{ mt: 2.5, mb: 1.5 }}>
+              Zutaten für {portionsText(form.servings)}
             </Typography>
             {form.ingredients.map((item, index) => (
-              <Box
+              <IngredientFields
                 key={index}
-                sx={{ display: "flex", gap: 1, alignItems: "center", flexWrap: "wrap", mb: 1.5 }}
-              >
-                <TextField
-                  size="small"
-                  label="Zutat"
-                  value={item.name}
-                  onChange={(e) => setIngredient(index, renamed(item, e.target.value))}
-                  sx={{ flex: "2 1 150px" }}
-                />
-                <TextField
-                  size="small"
-                  label="Menge"
-                  value={item.amount}
-                  onChange={(e) => setIngredient(index, withAmount(item, e.target.value))}
-                  sx={{ flex: "1 1 90px" }}
-                />
-                <Tooltip title="Grundzutat: ist ohnehin im Haus und wird nicht eingekauft">
-                  <Box sx={{ display: "flex", alignItems: "center" }}>
-                    <Checkbox
-                      size="small"
-                      checked={item.staple}
-                      onChange={(e) =>
-                        // "none" came with being a staple: an ingredient to buy is looked at anew.
-                        setIngredient(
-                          index,
-                          !e.target.checked && item.link_state === "none"
-                            ? { staple: false, link_state: undefined }
-                            : { staple: e.target.checked }
-                        )
-                      }
-                    />
-                    <Typography variant="caption" color="text.secondary">
-                      Grundzutat
-                    </Typography>
-                  </Box>
-                </Tooltip>
-                <Box sx={{ flex: "2 1 190px", minWidth: 0, display: "flex", alignItems: "center", gap: 0.75 }}>
-                  {item.staple ? null : item.picnic_id ? (
-                    <Chip
-                      size="small"
-                      label={`${fmtPacks(item.packs)} × ${item.picnic_name ?? item.picnic_id}`}
-                      onClick={() => setLinking(index)}
-                      // Removed on purpose: "no product", neither copied back nor linked by the groomer.
-                      onDelete={() =>
-                        setIngredient(index, { picnic_id: null, picnic_name: null, packs: 1, link_state: "none" })
-                      }
-                      sx={{ maxWidth: "100%", minWidth: 0 }}
-                    />
-                  ) : (
-                    <Button
-                      size="small"
-                      color="warning"
-                      disabled={!item.name.trim()}
-                      onClick={() => setLinking(index)}
-                    >
-                      Picnic-Produkt wählen
-                    </Button>
-                  )}
-                  {!item.staple && <LinkStateChip state={item.link_state} ready={groomerReady} />}
-                </Box>
-                <IconButton
-                  size="small"
-                  aria-label="Zutat entfernen"
-                  onClick={() =>
-                    setForm((f) => ({ ...f, ingredients: f.ingredients.filter((_, i) => i !== index) }))
-                  }
-                >
-                  <DeleteIcon fontSize="small" />
-                </IconButton>
-              </Box>
+                item={item}
+                groomerReady={groomerReady}
+                onChange={(patch) => setIngredient(index, patch)}
+                onLink={() => setLinking(index)}
+                onRemove={() =>
+                  setForm((f) => ({ ...f, ingredients: f.ingredients.filter((_, i) => i !== index) }))
+                }
+              />
             ))}
             <Button
-              size="small"
+              variant="outlined"
               startIcon={<AddIcon />}
               onClick={() => setForm((f) => ({ ...f, ingredients: [...f.ingredients, blankIngredient()] }))}
+              sx={{ minHeight: 44 }}
             >
-              Zutat
+              Zutat hinzufügen
             </Button>
 
             <TextField
-              label="Zubereitung (Markdown)"
+              label="Zubereitung"
+              helperText="Absätze durch eine Leerzeile, Schritte mit 1. 2. 3."
               value={form.instructions}
               onChange={(e) => setForm((f) => ({ ...f, instructions: e.target.value }))}
               fullWidth
@@ -376,43 +497,7 @@ const DishDialog = ({
             />
           </>
         )}
-      </DialogContent>
-
-      <DialogActions>
-        {dish && (
-          <Button color="error" onClick={remove} sx={{ mr: "auto" }}>
-            Löschen
-          </Button>
-        )}
-        {editing ? (
-          <>
-            <Button
-              onClick={() => {
-                if (dish) {
-                  setForm(toInput(dish));
-                  setEditing(false);
-                } else {
-                  onClose();
-                }
-              }}
-            >
-              Abbrechen
-            </Button>
-            <Button variant="contained" onClick={save} disabled={!valid || saving}>
-              Speichern
-            </Button>
-          </>
-        ) : (
-          <>
-            <Button startIcon={<EditIcon />} onClick={() => setEditing(true)} disabled={!dish}>
-              Bearbeiten
-            </Button>
-            <Button variant="contained" onClick={onClose}>
-              Schließen
-            </Button>
-          </>
-        )}
-      </DialogActions>
+      </PlannerDialog>
 
       <LinkDialog
         ingredient={linked ? linked.name : null}
@@ -428,7 +513,7 @@ const DishDialog = ({
           setLinking(null);
         }}
       />
-    </Dialog>
+    </>
   );
 };
 

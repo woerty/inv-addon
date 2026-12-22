@@ -1,87 +1,96 @@
 import { useState } from "react";
-import {
-  Box, Card, CardContent, Chip, Collapse, IconButton, Stack, Typography,
-} from "@mui/material";
+import { Box, ButtonBase, Chip, Collapse, Paper, Typography } from "@mui/material";
 import ExpandMoreIcon from "@mui/icons-material/ExpandMore";
 import type { PendingOrder } from "../../../types";
-import { formatPrice } from "../../../utils/format";
-import { PICNIC_IMG_BG } from "../../../utils/picnic";
+import { formatNearDay, formatPrice, formatTime, isUndeliverable, orderStatusLabel } from "../../../utils/format";
+import PicnicImage from "../../common/PicnicImage";
 
-const imgUrl = (imageId: string | null) =>
-  imageId
-    ? `https://storefront-prod.de.picnicinternational.com/static/images/${imageId}/small.png`
-    : undefined;
+const span = (start: string | null, end: string | null): string => [start, end].filter(Boolean).map(formatTime).join("–");
 
-const formatDate = (iso: string | null) => {
-  if (!iso) return "Unbekannt";
-  const d = new Date(iso);
-  return d.toLocaleDateString("de-DE", { weekday: "short", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+/** When it comes or came, and what else is known about the time. */
+const timesOf = (order: PendingOrder): { main: string; sub: string } => {
+  const { delivered_at, slot_start, slot_end, eta_start, eta_end, delivery_time } = order;
+  const slot = slot_start ? `Lieferfenster ${span(slot_start, slot_end)} Uhr` : "";
+  if (delivered_at) return { main: `${formatNearDay(delivered_at)}, ${formatTime(delivered_at)} Uhr`, sub: slot };
+  if (eta_start) {
+    return { main: `${formatNearDay(eta_start)}, voraussichtlich ${span(eta_start, eta_end)} Uhr`, sub: slot };
+  }
+  const start = slot_start ?? delivery_time;
+  if (!start) return { main: "Liefertermin nicht bekannt", sub: "" };
+  return { main: `${formatNearDay(start)}, ${span(start, slot_end)} Uhr`, sub: "" };
 };
 
-interface OrderCardProps { order: PendingOrder; }
+const statusColor = (status: string) => (status.toUpperCase() === "CURRENT" ? "primary" : "default");
 
-export default function OrderCard({ order }: OrderCardProps) {
-  const [expanded, setExpanded] = useState(false);
+/** An order: when it comes or came; a tap shows its articles. */
+export default function OrderCard({ order }: { order: PendingOrder }) {
+  const [open, setOpen] = useState(false);
+  const { main, sub } = timesOf(order);
+  const about = [
+    order.total_items === null ? "Artikel gerade nicht abrufbar" : `${order.total_items} Artikel`,
+    formatPrice(order.total_price_cents),
+  ].filter(Boolean).join(" · ");
+  const hasItems = order.items.length > 0;
 
   return (
-    <Card variant="outlined" sx={{ mb: 1 }}>
-      <CardContent sx={{ pb: expanded ? 1 : "16px !important" }}>
-        <Stack direction="row" justifyContent="space-between" alignItems="center">
-          <Box>
-            <Typography variant="body1" fontWeight={500}>
-              Lieferung {formatDate(order.delivery_time)}
-            </Typography>
-            <Typography variant="caption" color="text.secondary">
-              {order.total_items} Artikel
-              {order.total_price_cents != null && ` · ${formatPrice(order.total_price_cents)}`}
-            </Typography>
-          </Box>
-          <Stack direction="row" alignItems="center" spacing={1}>
-            <Chip label={order.status} size="small" variant="outlined" />
-            <IconButton size="small" onClick={() => setExpanded(!expanded)}
-              sx={{ transform: expanded ? "rotate(180deg)" : "none", transition: "0.2s" }}>
-              <ExpandMoreIcon />
-            </IconButton>
-          </Stack>
-        </Stack>
-        <Collapse in={expanded}>
-          <Stack spacing={1} sx={{ mt: 2 }}>
-            {order.items.map((item, i) => {
-              const onOffer = item.promo_price_cents != null && item.price_cents != null;
-              return (
-                <Stack key={i} direction="row" alignItems="center" spacing={1}>
-                  {item.image_id && (
-                    <Box component="img" src={imgUrl(item.image_id)} alt={item.name}
-                      sx={{ width: 32, height: 32, objectFit: "contain", bgcolor: PICNIC_IMG_BG, borderRadius: 1, p: 0.5 }} />
+    <Paper variant="outlined" sx={{ borderRadius: 2, overflow: "hidden" }}>
+      <ButtonBase
+        onClick={() => setOpen((now) => !now)}
+        disabled={!hasItems}
+        aria-expanded={hasItems ? open : undefined}
+        sx={{ width: "100%", p: 1.5, gap: 1, textAlign: "left", minHeight: 64 }}
+      >
+        <Box sx={{ flex: 1, minWidth: 0 }}>
+          <Typography sx={{ fontWeight: 600 }}>{main}</Typography>
+          <Typography variant="body2" color="text.secondary">{about}</Typography>
+          {sub && <Typography variant="body2" color="text.secondary">{sub}</Typography>}
+        </Box>
+        <Chip
+          label={orderStatusLabel(order.status)}
+          size="small"
+          color={statusColor(order.status)}
+          variant="outlined"
+          sx={{ flexShrink: 0 }}
+        />
+        {hasItems && (
+          <ExpandMoreIcon
+            sx={{ color: "text.secondary", transform: open ? "rotate(180deg)" : "none", transition: "transform 0.2s" }}
+          />
+        )}
+      </ButtonBase>
+      <Collapse in={open} unmountOnExit>
+        <Box sx={{ px: 1.5, pb: 1 }}>
+          {order.items.map((item) => {
+            const reduced = item.promo_price_cents != null && item.price_cents != null;
+            const priced = item.price_cents != null && !isUndeliverable(item.price_cents);
+            return (
+              <Box
+                key={item.picnic_id}
+                sx={{ display: "flex", alignItems: "center", gap: 1.5, py: 0.75, borderTop: 1, borderColor: "divider" }}
+              >
+                <PicnicImage imageId={item.image_id} size={36} />
+                <Box sx={{ flex: 1, minWidth: 0 }}>
+                  <Typography variant="body2" sx={{ overflowWrap: "anywhere" }}>{item.name}</Typography>
+                  {item.promo_text && (
+                    <Typography variant="caption" color="error.light">{item.promo_text}</Typography>
                   )}
-                  <Box flex={1} minWidth={0}>
-                    <Typography variant="body2" noWrap>{item.name}</Typography>
-                    {item.promo_text && (
-                      <Chip label={item.promo_text} size="small" color="error" variant="outlined"
-                        sx={{ height: 18, fontSize: "0.65rem", "& .MuiChip-label": { px: 0.75 } }} />
-                    )}
-                  </Box>
-                  <Typography variant="body2" color="text.secondary">{item.quantity}x</Typography>
-                  {item.price_cents != null && (
-                    <Stack alignItems="flex-end" sx={{ minWidth: 64 }}>
-                      {onOffer && (
-                        <Typography variant="caption" color="text.secondary"
-                          sx={{ textDecoration: "line-through", lineHeight: 1.1 }}>
-                          {formatPrice(item.price_cents * item.quantity)}
-                        </Typography>
-                      )}
-                      <Typography variant="body2" fontWeight={600}
-                        color={onOffer ? "error.main" : "text.primary"}>
-                        {formatPrice((onOffer ? item.promo_price_cents! : item.price_cents) * item.quantity)}
-                      </Typography>
-                    </Stack>
+                </Box>
+                <Typography variant="body2" color="text.secondary">{item.quantity} ×</Typography>
+                <Box sx={{ minWidth: 60, textAlign: "right" }}>
+                  {reduced && priced && (
+                    <Typography variant="caption" color="text.secondary" component="div" sx={{ textDecoration: "line-through" }}>
+                      {formatPrice(item.price_cents! * item.quantity)}
+                    </Typography>
                   )}
-                </Stack>
-              );
-            })}
-          </Stack>
-        </Collapse>
-      </CardContent>
-    </Card>
+                  <Typography variant="body2" sx={{ fontWeight: 600 }}>
+                    {priced && formatPrice((item.promo_price_cents ?? item.price_cents!) * item.quantity)}
+                  </Typography>
+                </Box>
+              </Box>
+            );
+          })}
+        </Box>
+      </Collapse>
+    </Paper>
   );
 }

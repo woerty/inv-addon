@@ -268,3 +268,26 @@ async def test_completed_order_has_delivered_at():
     result = await parse_recent_orders(client, completed=1)
     order = result.orders[0]
     assert (order.delivered_at.hour, order.delivered_at.minute) == (19, 38)
+
+
+async def test_order_without_details_is_built_from_the_summary():
+    """Picnic lists the order but does not give its details: it is on its way
+    all the same, and nothing is said about its articles."""
+    slot = {"window_start": "2026-12-21T19:00:00+01:00", "window_end": "2026-12-21T21:00:00+01:00"}
+    eta = {"start": "2026-12-21T20:19:00+01:00", "end": "2026-12-21T20:39:00+01:00"}
+    client = FakePicnicClient()
+    client.deliveries_summary = [
+        _summary("d1", "CURRENT", "2026-12-20T19:00:00+01:00"),
+        {"delivery_id": "d2", "status": "CURRENT", "slot": slot, "eta2": eta},
+    ]
+    client.delivery_details = {"d1": _make_delivery("d1", "CURRENT", [_make_item("s100", "Milch", 2)])}
+
+    known, bare = (await parse_recent_orders(client, completed=0)).orders
+
+    assert known.total_items == 2
+    assert (bare.delivery_id, bare.status) == ("d2", "CURRENT")
+    assert (bare.total_items, bare.total_price_cents, bare.items) == (None, None, [])
+    assert bare.delivery_time.isoformat() == bare.slot_start.isoformat() == slot["window_start"]
+    assert bare.delivery_time_end.isoformat() == bare.slot_end.isoformat() == slot["window_end"]
+    assert (bare.eta_start.isoformat(), bare.eta_end.isoformat()) == (eta["start"], eta["end"])
+    assert (await parse_pending_orders(client)).quantity_map == {"s100": 2}

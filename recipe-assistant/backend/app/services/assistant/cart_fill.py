@@ -151,12 +151,13 @@ async def end_interrupted_fills(session_factory: async_sessionmaker) -> None:
         async with session_factory() as db:
             await end_orphaned_fills(db)
 
-    await _written("cart cards left over from the last run could not be ended", end)
+    await written("cart cards left over from the last run could not be ended", end)
 
 
-async def _written(problem: str, write: Callable[[], Awaitable[None]]) -> None:
+async def written(problem: str, write: Callable[[], Awaitable[None]]) -> None:
     """Do `write` until it works; after WRITE_PAUSES_S give up and log `problem`.
-    end_orphaned_fills makes up for it."""
+    Whoever reads the conversation makes up for it (end_orphaned_fills, and
+    loop.recover_interrupted_turns)."""
     for pause in (*WRITE_PAUSES_S, None):
         try:
             return await write()
@@ -226,7 +227,7 @@ async def fill_cart(
         async def write() -> None:
             await fill.save(result, status=status)
     # After the claim: this may take a while when the database is away.
-    await _written(f"cart job of proposal {proposal_id}: its end could not be written", write)
+    await written(f"cart job of proposal {proposal_id}: its end could not be written", write)
 
 
 async def _put_back(session_factory: async_sessionmaker, proposal_id: int, thread_id: int, why: str) -> None:

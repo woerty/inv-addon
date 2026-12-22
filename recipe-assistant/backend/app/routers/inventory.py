@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import hmac
-from datetime import date
+from datetime import UTC, date, datetime
 
 from fastapi import APIRouter, Depends, Header, HTTPException, UploadFile
 from fastapi.responses import JSONResponse, Response
@@ -447,23 +447,42 @@ async def update_item(
     if not item:
         raise HTTPException(status_code=404, detail=f"Kein Artikel mit Barcode {barcode} gefunden")
 
+    if req.seen_quantity is not None and req.seen_quantity != item.quantity:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "error": f"Die Menge von „{item.name}“ ist inzwischen {item.quantity}. "
+                "Gespeichert wurde nichts, bitte noch einmal prüfen.",
+                "code": "quantity_changed",
+            },
+        )
+
+    name = req.name.strip() if req.name is not None else item.name
+    if not name:
+        raise HTTPException(status_code=400, detail="Der Name darf nicht leer sein.")
+    category = (req.category or "").strip() or item.category
+    if (name, category) != (item.name, item.category):
+        # The groomer leaves alone what a person has set.
+        item.groomed_at = datetime.now(UTC).replace(tzinfo=None)
+    if name != item.name:
+        await _log_action(db, barcode, "update", f"umbenannt: {item.name} → {name}", name=name)
+    item.name, item.category = name, category
+
     went_down = False
     if req.quantity is not None:
         old_qty = item.quantity
         if req.quantity < old_qty:
-            # Decrement path: helper enforces delete-iff-not-tracked; the
-            # restock check follows the commit.
+            # Decrement path: the restock check follows the commit. An amount
+            # set to 0 keeps the row; only DELETE deletes.
             went_down = True
-            deleted = await _apply_decrement(
+            await _apply_decrement(
                 db,
                 item,
                 req.quantity,
-                action="update" if req.quantity > 0 else "delete",
+                action="update",
                 log_details=f"quantity: {old_qty} → {req.quantity}",
+                keep=True,
             )
-            if deleted:
-                await db.commit()
-                return {"message": f"Artikel mit Barcode {barcode} wurde gelöscht."}
         else:
             # Non-decrement (increment or no-op on quantity): no restock
             # check, no delete rule — simple assignment.
@@ -476,7 +495,7 @@ async def update_item(
     if req.storage_location is not None:
         item.storage_location_id = await _resolve_storage_location(db, req.storage_location)
 
-    if req.expiration_date is not None:
+    if "expiration_date" in req.model_fields_set:
         item.expiration_date = req.expiration_date
 
     if req.include_in_sheet is not None:

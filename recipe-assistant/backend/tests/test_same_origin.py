@@ -100,6 +100,15 @@ async def test_every_route_that_changes_something_is_guarded(client):
     assert refused > 40
 
 
+async def test_only_the_own_page_can_have_images_looked_up(client, images):
+    """The run goes on in the background, so a refusal has to come before it starts."""
+    path = "/api/inventory/backfill-images"
+    assert (await client.post(path, headers={"Host": HERE, "Origin": ELSEWHERE})).status_code == 403
+    assert images._task is None
+    answer = await client.post(path, headers={"Host": HERE, "Origin": f"http://{HERE}"})
+    assert (answer.status_code, images._task.done()) == (200, True), answer.text
+
+
 @pytest.mark.parametrize("method, headers, passes", [
     ("POST", [(b"host", b"a"), (b"origin", b"http://b")], False),
     ("DELETE", [(b"host", b"a"), (b"origin", b"http://a"), (b"origin", b"http://b")], False),

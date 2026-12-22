@@ -53,13 +53,84 @@ async def test_update_item_quantity(client: AsyncClient):
 
 
 @pytest.mark.asyncio
-async def test_update_quantity_to_zero_deletes(client: AsyncClient):
+async def test_update_quantity_to_zero_keeps_the_article(client: AsyncClient):
+    """Only DELETE deletes; the page asks before it."""
     await client.post("/api/inventory/barcode", json={"barcode": "2222222222222"})
     response = await client.put("/api/inventory/2222222222222", json={"quantity": 0})
     assert response.status_code == 200
     inv = await client.get("/api/inventory/")
     matching = [i for i in inv.json() if i["barcode"] == "2222222222222"]
-    assert len(matching) == 0
+    assert [i["quantity"] for i in matching] == [0]
+
+    assert (await client.put("/api/inventory/2222222222222", json={"quantity": -1})).status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_an_amount_set_on_an_old_view_is_refused(client: AsyncClient):
+    """Sam saw 3 and sets 2. Chris has taken one meanwhile: nothing of what Sam
+    sent is saved, and the answer names what is there now."""
+    async with TestingSessionLocal() as db:
+        db.add(InventoryItem(barcode="b1", name="Milch", category="Kühlware", quantity=3))
+        await db.commit()
+    await client.post("/api/inventory/scan-out", json={"barcode": "b1"})
+    before = (await client.get("/api/inventory/")).json()
+
+    sent = {"name": "Hafermilch", "category": "Vorrat", "storage_location": "Keller", "include_in_sheet": True}
+    response = await client.put("/api/inventory/b1", json={**sent, "quantity": 2, "seen_quantity": 3})
+    assert response.status_code == 409
+    assert response.json()["detail"] == {
+        "error": "Die Menge von „Milch“ ist inzwischen 2. Gespeichert wurde nichts, bitte noch einmal prüfen.",
+        "code": "quantity_changed",
+    }
+    assert (await client.get("/api/inventory/")).json() == before
+    async with TestingSessionLocal() as db:
+        assert (await db.scalars(select(InventoryLog.action))).all() == ["scan-out"]
+        assert (await db.scalar(select(InventoryItem))).groomed_at is None
+
+    # Decided again on what is there now.
+    response = await client.put("/api/inventory/b1", json={**sent, "quantity": 1, "seen_quantity": 2})
+    assert response.status_code == 200
+    [item] = (await client.get("/api/inventory/")).json()
+    assert (item["name"], item["quantity"]) == ("Hafermilch", 1)
+
+
+@pytest.mark.asyncio
+async def test_who_does_not_say_what_was_seen_sets_the_amount_as_ever(client: AsyncClient):
+    async with TestingSessionLocal() as db:
+        db.add(InventoryItem(barcode="b1", name="Milch", quantity=3))
+        await db.commit()
+    await client.post("/api/inventory/scan-out", json={"barcode": "b1"})
+    for body in ({"quantity": 5}, {"quantity": 4, "seen_quantity": None}):
+        assert (await client.put("/api/inventory/b1", json=body)).status_code == 200
+        [item] = (await client.get("/api/inventory/")).json()
+        assert item["quantity"] == body["quantity"]
+
+
+async def test_update_name_category_and_date(client: AsyncClient):
+    await client.post("/api/inventory/barcode", json={"barcode": "2222222222222"})
+    url = "/api/inventory/2222222222222"
+
+    async def item() -> dict:
+        return next(i for i in (await client.get("/api/inventory/")).json() if i["barcode"] == "2222222222222")
+
+    sent = {"name": " 10 Eier ", "category": "Eier", "expiration_date": "2027-01-05"}
+    assert (await client.put(url, json=sent)).status_code == 200
+    changed = await item()
+    assert (changed["name"], changed["category"], changed["expiration_date"]) == ("10 Eier", "Eier", "2027-01-05")
+
+    # What is not sent stays; an explicit null takes the date away.
+    await client.put(url, json={"quantity": 3})
+    assert (await item())["expiration_date"] == "2027-01-05"
+    await client.put(url, json={"expiration_date": None})
+    assert (await item())["expiration_date"] is None
+
+    assert (await client.put(url, json={"name": "  "})).status_code == 400
+    assert (await item())["name"] == "10 Eier"
+    async with TestingSessionLocal() as db:  # what a person has set, the groomer leaves alone
+        assert (await db.scalar(select(InventoryItem))).groomed_at is not None
+    # The new name is no amount in the article's history.
+    detail = (await client.get("/api/dashboard/product/2222222222222")).json()
+    assert [h["quantity_after"] for h in detail["history"]] == [3]
 
 
 @pytest.mark.asyncio

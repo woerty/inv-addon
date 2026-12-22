@@ -22,6 +22,11 @@ MODEL = "claude-opus-5-5"
 FALLBACK_BETA = "server-side-fallback-2026-07-01"
 MAX_TOKENS = 16000
 
+#: Answers that are none.
+REFUSED = "Claude hat die Anfrage abgelehnt."
+TOO_LONG = "Die Antwort wurde zu lang."
+NO_ANSWER = "Claude hat keine Antwort geliefert. Bitte noch einmal versuchen."
+
 
 class AIError(Exception):
     """Claude could not answer; `message` is shown to the household.
@@ -83,6 +88,47 @@ def _status_kind(status: int) -> str:
     return "status"
 
 
+def to_ai_error(exc: Exception) -> AIError | None:
+    """What an exception of the SDK means for the household; None for any other
+    exception, which the caller should let through."""
+    if isinstance(exc, anthropic.AuthenticationError):
+        return AIError(
+            "Der Anthropic-API-Schlüssel wurde abgelehnt. Bitte in den Add-on-Optionen prüfen.",
+            503,
+            "auth",
+        )
+    if isinstance(exc, anthropic.RateLimitError):
+        return _busy()
+    if isinstance(exc, anthropic.APIStatusError):
+        log.warning("claude request failed: %s %s", exc.status_code, exc.message)
+        if exc.status_code < 400:
+            # The answer had begun; what broke it off is named inside the stream only.
+            if exc.type in ("overloaded_error", "rate_limit_error"):
+                return _busy()
+            return AIError(NO_ANSWER)
+        kind = _status_kind(exc.status_code)
+        if kind == "account":
+            message = (f"Claude nimmt mit diesem Schlüssel keine Anfragen an ({exc.status_code}). "
+                       "Bitte das Anthropic-Konto prüfen.")
+        else:
+            message = f"Claude hat die Anfrage nicht angenommen ({exc.status_code})."
+        return AIError(message, kind=kind)
+    if isinstance(exc, anthropic.APIConnectionError):
+        return AIError(
+            "Claude ist nicht erreichbar. Besteht eine Internetverbindung?", kind="connection"
+        )
+    # Without any credentials the SDK refuses before sending, as a TypeError.
+    if isinstance(exc, TypeError) and "authentication" in str(exc):
+        return _no_key()
+    return None
+
+
+def _busy() -> AIError:
+    return AIError(
+        "Claude ist gerade ausgelastet. Bitte gleich noch einmal versuchen.", kind="rate_limit"
+    )
+
+
 async def ask_json(
     client: anthropic.AsyncAnthropic,
     *,
@@ -110,40 +156,16 @@ async def ask_json(
             betas=[FALLBACK_BETA],
             fallbacks="default",
         )
-    except anthropic.AuthenticationError as exc:
-        raise AIError(
-            "Der Anthropic-API-Schlüssel wurde abgelehnt. Bitte in den Add-on-Optionen prüfen.",
-            503,
-            "auth",
-        ) from exc
-    except anthropic.RateLimitError as exc:
-        raise AIError(
-            "Claude ist gerade ausgelastet. Bitte gleich noch einmal versuchen.", kind="rate_limit"
-        ) from exc
-    except anthropic.APIStatusError as exc:
-        log.warning("claude request failed: %s %s", exc.status_code, exc.message)
-        kind = _status_kind(exc.status_code)
-        if kind == "account":
-            message = (f"Claude nimmt mit diesem Schlüssel keine Anfragen an ({exc.status_code}). "
-                       "Bitte das Anthropic-Konto prüfen.")
-        else:
-            message = f"Claude hat die Anfrage nicht angenommen ({exc.status_code})."
-        raise AIError(message, kind=kind) from exc
-    except anthropic.APIConnectionError as exc:
-        raise AIError(
-            "Claude ist nicht erreichbar. Besteht eine Internetverbindung?", kind="connection"
-        ) from exc
-    except TypeError as exc:
-        # Without any credentials the SDK refuses before sending, as a TypeError.
-        if "authentication" not in str(exc):
+    except Exception as exc:
+        if (error := to_ai_error(exc)) is None:
             raise
-        raise _no_key() from exc
+        raise error from exc
 
     if response.stop_reason == "refusal":
-        raise AIError("Claude hat die Anfrage abgelehnt.", kind="refusal")
+        raise AIError(REFUSED, kind="refusal")
     if response.stop_reason == "max_tokens":
-        raise AIError("Die Antwort wurde zu lang.", kind="max_tokens")
+        raise AIError(TOO_LONG, kind="max_tokens")
     text = next((block.text for block in response.content if block.type == "text"), None)
     if text is None:
-        raise AIError("Claude hat keine Antwort geliefert. Bitte noch einmal versuchen.", kind="empty")
+        raise AIError(NO_ANSWER, kind="empty")
     return text

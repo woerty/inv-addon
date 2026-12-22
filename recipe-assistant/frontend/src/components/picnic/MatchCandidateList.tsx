@@ -1,58 +1,33 @@
-import { Box, List, ListItemButton, ListItemText, Typography } from "@mui/material";
+import { Box, FormControlLabel, Radio, RadioGroup, Typography } from "@mui/material";
 import type { MatchSuggestion } from "../../types";
+import { matchReasonLabel } from "../../utils/format";
 
 interface Props {
   suggestions: MatchSuggestion[];
   selectedBarcode: string | null;
-  onSelect: (barcode: string | null) => void;
+  onSelect: (barcode: string) => void;
 }
 
+/** The articles of the stock a delivered product may be, the likeliest first. */
 export function MatchCandidateList({ suggestions, selectedBarcode, onSelect }: Props) {
-  if (suggestions.length === 0) {
-    return (
-      <Typography variant="body2" color="text.secondary">
-        Kein Vorschlag
-      </Typography>
-    );
-  }
-
   return (
-    <Box>
-      <List dense disablePadding>
-        {suggestions.map((s) => {
-          const isSelected = s.inventory_barcode === selectedBarcode;
-          const tier =
-            s.score >= 92 ? "confident" : s.score >= 75 ? "uncertain" : "weak";
-          const scoreColor =
-            tier === "confident"
-              ? "success.main"
-              : tier === "uncertain"
-              ? "warning.main"
-              : "text.secondary";
-
-          return (
-            <ListItemButton
-              key={s.inventory_barcode}
-              selected={isSelected}
-              onClick={() => onSelect(isSelected ? null : s.inventory_barcode)}
-              sx={{ borderRadius: 1, mb: 0.5 }}
-            >
-              <ListItemText
-                primary={s.inventory_name}
-                secondary={
-                  <Typography
-                    component="span"
-                    variant="caption"
-                    color={scoreColor}
-                  >
-                    {Math.round(s.score)} — {s.reason}
-                  </Typography>
-                }
-              />
-            </ListItemButton>
-          );
-        })}
-      </List>
-    </Box>
+    <RadioGroup value={selectedBarcode ?? ""} onChange={(e) => onSelect(e.target.value)}>
+      {suggestions.map((s) => (
+        <FormControlLabel
+          key={s.inventory_barcode}
+          value={s.inventory_barcode}
+          control={<Radio size="small" />}
+          sx={{ mr: 0, minHeight: 44, "& .MuiFormControlLabel-label": { flex: 1, minWidth: 0 } }}
+          label={
+            <Box>
+              <Typography variant="body2" sx={{ overflowWrap: "anywhere" }}>{s.inventory_name}</Typography>
+              <Typography variant="caption" color={s.score >= 75 ? "text.secondary" : "warning.main"} component="div">
+                {Math.round(s.score)} % · {matchReasonLabel(s.reason)}
+              </Typography>
+            </Box>
+          }
+        />
+      ))}
+    </RadioGroup>
   );
 }

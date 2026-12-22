@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import date, datetime
 from typing import Literal
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, model_validator
 
 
 # --- Status ---
@@ -138,6 +138,10 @@ class CartResponse(BaseModel):
     total_price_cents: int
 
 
+class StockRequest(BaseModel):
+    picnic_ids: list[str]
+
+
 class CartModifyRequest(BaseModel):
     picnic_id: str
     count: int = 1
@@ -160,7 +164,7 @@ class PendingOrder(BaseModel):
     status: str
     delivery_time: datetime | None = None
     delivery_time_end: datetime | None = None
-    total_items: int
+    total_items: int | None  # None: Picnic did not give the order's details
     total_price_cents: int | None = None
     items: list[PendingOrderItem]
     # Booked two-hour window, Picnic's live arrival estimate (set on the day of
@@ -170,8 +174,6 @@ class PendingOrder(BaseModel):
     eta_start: datetime | None = None
     eta_end: datetime | None = None
     delivered_at: datetime | None = None
-    # False: Picnic wouldn't say what is in it (only with `keep_unread`).
-    details_read: bool = Field(default=True, exclude=True)
 
 
 class PendingOrdersResponse(BaseModel):
@@ -205,6 +207,15 @@ class DeliverySlotsResponse(BaseModel):
 
 class SetSlotRequest(BaseModel):
     slot_id: str
+
+
+class CheckoutRequest(BaseModel):
+    """What the person saw when confirming the order; None = not compared."""
+
+    expected_items: dict[str, int] | None = None  # picnic_id -> count
+    expected_count: int | None = None
+    expected_total_cents: int | None = None
+    expected_slot_id: str | None = None
 
 
 class OrderPlacedResult(BaseModel):

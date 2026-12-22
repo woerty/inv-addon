@@ -24,7 +24,7 @@ import logging
 import re
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
-from datetime import UTC, date, datetime, timedelta
+from datetime import date, datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -47,7 +47,7 @@ from app.services.assistant.args import (
     ProposeStockArgs,
 )
 from app.services.assistant.cart_fill import being_started, end_orphaned_fills
-from app.services.assistant.context import ToolContext, ToolError
+from app.services.assistant.context import ToolContext, ToolError, utc_now, whole
 from app.services.assistant.limits import (
     MAX_CARD_SUMMARY,
     MAX_CARD_TITLE,
@@ -111,11 +111,6 @@ class ProposalConflict(Exception):
 
 class ProposalGone(Exception):
     """The card has expired or does not exist; the text is for the person."""
-
-
-def _now() -> datetime:
-    """Naive UTC, as in the database."""
-    return datetime.now(UTC).replace(tzinfo=None)
 
 
 def _local_day(at: datetime) -> date:
@@ -199,10 +194,31 @@ async def _propose(ctx: ToolContext, kind: str, payload: dict, rejected: list[di
         thread_id=ctx.thread_id, turn_id=ctx.turn_id, tool_use_id=ctx.tool_use_id, kind=kind,
         status="pending", payload=payload, expires_at=ctx.now + PROPOSAL_TTL,
     )
+    await _put_on_the_table(ctx, p)
+    return {**answer_of(p), "rejected": rejected}
+
+
+@whole
+async def _put_on_the_table(ctx: ToolContext, p: AssistantProposal) -> None:
     ctx.db.add(p)
     await ctx.db.commit()
     ctx.emit("proposal", card(p))
-    return {"proposal_id": p.id, "status": "wartet", "hinweis": HINT, "rejected": rejected}
+
+
+def answer_of(p: AssistantProposal) -> dict:
+    """What Claude is told of a card it has made; it does not see the card itself. When the
+    answer was stopped before the tool could say so, this is what its call gets as result."""
+    answer = {"proposal_id": p.id, "status": "wartet", "hinweis": HINT,
+              "rejected": p.payload.get("rejected", [])}
+    if p.kind == "cart":
+        lines = p.payload["lines"]
+        answer |= {
+            "line_count": len(lines),
+            "total_cents": p.payload["total_cents"],
+            "unavailable": [{"picnic_id": line["picnic_id"], "name": line["name"]}
+                            for line in lines if not line["available"]],
+        }
+    return answer
 
 
 async def _supersede(ctx: ToolContext, kind: str, *which: ColumnElement[bool]) -> None:
@@ -224,7 +240,11 @@ def _no_item(barcode: str) -> str:
 
 
 async def propose_cart(ctx: ToolContext, args: ProposeCartArgs) -> dict:
-    """Tool propose_cart: products for the Picnic cart. Replaces the thread's waiting cart card."""
+    """Tool propose_cart: products for the Picnic cart. Replaces the thread's waiting cart card.
+
+    The answer also has what Claude is to say of the card: line_count, total_cents
+    (lines without a price do not count) and unavailable.
+    """
     products = {
         product.picnic_id: product for product in await ctx.db.scalars(
             select(PicnicProduct).where(
@@ -646,6 +666,19 @@ async def dismiss_proposal(db: AsyncSession, proposal_id: int) -> AssistantPropo
     return p
 
 
+async def expire_proposals(db: AsyncSession, thread_id: int) -> None:
+    """Mark the thread's waiting cards whose time is over. `decided_at` stays empty, as
+    nobody decided. Commits."""
+    await db.execute(
+        update(AssistantProposal)
+        .where(AssistantProposal.thread_id == thread_id, AssistantProposal.status == "pending",
+               AssistantProposal.expires_at <= utc_now())
+        .values(status="expired")
+        .execution_options(synchronize_session=False)
+    )
+    await db.commit()
+
+
 async def _claim(db: AsyncSession, proposal_id: int) -> AssistantProposal:
     """The card, `running` in this transaction only: until the commit everybody
     else sees it `pending`, and a second tap waits for how this one ends.
@@ -674,7 +707,7 @@ async def _decide(db: AsyncSession, proposal_id: int, status: str) -> AssistantP
     decided = await db.execute(
         update(AssistantProposal)
         .where(AssistantProposal.id == proposal_id, AssistantProposal.status == "pending")
-        .values(status=status, decided_at=_now(), result=None)
+        .values(status=status, decided_at=utc_now(), result=None)
         .execution_options(synchronize_session=False)
     )
     p = await db.get(AssistantProposal, proposal_id, populate_existing=True)
@@ -709,7 +742,7 @@ def _coming(packs: int) -> str:
 
 async def _apply_plan(db: AsyncSession, payload: dict) -> tuple[list[dict], str]:
     """Add the entries; the key of a line is its place on the card."""
-    today = _local_day(_now())
+    today = _local_day(utc_now())
     lines = []
     for place, planned in enumerate(payload["entries"]):
         # A card may be older than a field that an update has brought.

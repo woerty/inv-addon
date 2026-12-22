@@ -1,7 +1,9 @@
-import { Box, Paper, Typography } from "@mui/material";
+import { Box, Typography } from "@mui/material";
 import BarChartIcon from "@mui/icons-material/BarChart";
 import { LineChart, Line, ResponsiveContainer } from "recharts";
+import { chartColors } from "../../theme";
 import type { TopConsumer } from "../../types";
+import SectionCard from "../common/SectionCard";
 
 interface Props {
   consumers: TopConsumer[];
@@ -10,11 +12,7 @@ interface Props {
 
 export default function TopConsumers({ consumers, onSelect }: Props) {
   return (
-    <Paper variant="outlined" sx={{ p: 2, height: "100%", borderRadius: 2 }}>
-      <Box sx={{ display: "flex", alignItems: "center", gap: 0.5, mb: 1 }}>
-        <BarChartIcon sx={{ fontSize: 18, color: "text.secondary" }} />
-        <Typography variant="subtitle2" color="text.secondary">Top-Verbraucher</Typography>
-      </Box>
+    <SectionCard title="Top-Verbraucher" icon={<BarChartIcon />}>
       {consumers.length === 0 && (
         <Typography variant="body2" color="text.secondary">Keine Daten</Typography>
       )}
@@ -39,7 +37,7 @@ export default function TopConsumers({ consumers, onSelect }: Props) {
           <Box sx={{ width: 50, height: 20 }}>
             <ResponsiveContainer width="100%" height="100%">
               <LineChart data={c.sparkline.map((v, i) => ({ v, i }))}>
-                <Line type="monotone" dataKey="v" stroke="#5c6bc0" strokeWidth={1.5} dot={false} />
+                <Line type="monotone" dataKey="v" stroke={chartColors[0]} strokeWidth={1.5} dot={false} />
               </LineChart>
             </ResponsiveContainer>
           </Box>
@@ -48,6 +46,6 @@ export default function TopConsumers({ consumers, onSelect }: Props) {
           </Typography>
         </Box>
       ))}
-    </Paper>
+    </SectionCard>
   );
 }

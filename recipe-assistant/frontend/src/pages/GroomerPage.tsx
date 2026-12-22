@@ -4,7 +4,6 @@ import {
   Button,
   Chip,
   CircularProgress,
-  Paper,
   ToggleButton,
   ToggleButtonGroup,
   Typography,
@@ -13,11 +12,13 @@ import AutoFixHighIcon from "@mui/icons-material/AutoFixHigh";
 import PowerSettingsNewIcon from "@mui/icons-material/PowerSettingsNew";
 import RefreshIcon from "@mui/icons-material/Refresh";
 import WarningAmberIcon from "@mui/icons-material/WarningAmber";
+import SectionCard from "../components/common/SectionCard";
 import GroomLogList from "../components/groomer/GroomLogList";
+import PageBody from "../components/layout/PageBody";
 import { useRegisterRefresh } from "../components/RefreshProvider";
 import { useGroomer } from "../hooks/useGroomer";
 import type { GroomerStatus } from "../types";
-import { timeAgo } from "../utils/format";
+import { relativeTime } from "../utils/format";
 
 /** Backlog keys (identifiers) in run order, with what waits there. */
 const BACKLOG: { key: string; one: string; many: string }[] = [
@@ -88,9 +89,9 @@ const StatusCard = ({
     // The sentence already says what to do (e.g. the missing key).
     icon = <WarningAmberIcon color="warning" />;
     headline = finished.error;
-    since = `Letzter Lauf: ${timeAgo(finished.finished_at)}`;
+    since = `Letzter Lauf: ${relativeTime(finished.finished_at)}`;
   } else {
-    headline = `Zuletzt gepflegt ${timeAgo(finished.finished_at)}`;
+    headline = `Zuletzt gepflegt: ${relativeTime(finished.finished_at)}`;
   }
 
   // Task errors are information: the groomer goes on by itself.
@@ -109,7 +110,7 @@ const StatusCard = ({
   });
 
   return (
-    <Paper variant="outlined" sx={{ p: 2, mb: 2.5 }}>
+    <SectionCard>
       <Box sx={{ display: "flex", gap: 1.5, alignItems: "flex-start", flexWrap: "wrap" }}>
         <Box sx={{ display: "flex", gap: 1.25, flex: "1 1 260px", minWidth: 0 }}>
           <Box sx={{ display: "flex", width: 24, justifyContent: "center", pt: 0.25, flexShrink: 0 }}>
@@ -174,7 +175,7 @@ const StatusCard = ({
           ))}
         </Box>
       )}
-    </Paper>
+    </SectionCard>
   );
 };
 
@@ -185,17 +186,14 @@ const GroomerPage = () => {
   useRegisterRefresh(groomer.refresh);
 
   return (
-    <Box sx={{ p: { xs: 1, sm: 2 } }}>
-      <Paper sx={{ p: { xs: 1.5, sm: 2.5 }, maxWidth: 960, mx: "auto" }}>
-        <Typography variant="h4" gutterBottom>
-          Pflege
-        </Typography>
-        <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
-          Die Pflege sucht von selbst Picnic-Produkte zu Zutaten, macht aus Einträgen im Wochenplan
-          Gerichte und räumt das Inventar auf. Was sie getan hat, lässt sich hier prüfen und
-          zurücknehmen.
-        </Typography>
+    <PageBody>
+      <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
+        Die Pflege sucht von selbst Picnic-Produkte zu Zutaten, macht aus Einträgen im Wochenplan
+        Gerichte und räumt das Inventar auf. Was sie getan hat, lässt sich hier prüfen und
+        zurücknehmen.
+      </Typography>
 
+      <Box sx={{ mb: 2.5 }}>
         <StatusCard
           status={status}
           error={groomer.statusError}
@@ -203,34 +201,34 @@ const GroomerPage = () => {
           onRun={groomer.runNow}
           onRetry={groomer.retryStatus}
         />
+      </Box>
 
-        <ToggleButtonGroup
-          exclusive
-          size="small"
-          value={view}
-          onChange={(_, next) => next !== null && groomer.setView(next)}
-          sx={{ mb: 0.5 }}
-        >
-          <ToggleButton value="open">
-            {status ? `Zu prüfen (${status.open})` : "Zu prüfen"}
-          </ToggleButton>
-          <ToggleButton value="all">Alles</ToggleButton>
-        </ToggleButtonGroup>
+      <ToggleButtonGroup
+        exclusive
+        size="small"
+        value={view}
+        onChange={(_, next) => next !== null && groomer.setView(next)}
+        sx={{ mb: 0.5 }}
+      >
+        <ToggleButton value="open">
+          {status ? `Zu prüfen (${status.open})` : "Zu prüfen"}
+        </ToggleButton>
+        <ToggleButton value="all">Alles</ToggleButton>
+      </ToggleButtonGroup>
 
-        <GroomLogList
-          entries={groomer.entries}
-          loading={groomer.loading}
-          emptyText={view === "open" ? "Nichts zu prüfen." : "Noch keine Einträge."}
-          error={groomer.listError}
-          onRetry={groomer.retryList}
-          busy={groomer.busy}
-          onAction={groomer.act}
-          hasMore={groomer.hasMore}
-          loadingMore={groomer.loadingMore}
-          onLoadMore={groomer.loadMore}
-        />
-      </Paper>
-    </Box>
+      <GroomLogList
+        entries={groomer.entries}
+        loading={groomer.loading}
+        emptyText={view === "open" ? "Nichts zu prüfen." : "Noch keine Einträge."}
+        error={groomer.listError}
+        onRetry={groomer.retryList}
+        busy={groomer.busy}
+        onAction={groomer.act}
+        hasMore={groomer.hasMore}
+        loadingMore={groomer.loadingMore}
+        onLoadMore={groomer.loadMore}
+      />
+    </PageBody>
   );
 };
 

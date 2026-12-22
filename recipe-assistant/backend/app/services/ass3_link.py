@@ -1287,7 +1287,7 @@ class Ass3Link:
                 deadline.start()
                 asked_at, generation = self._clock(), plan_ops.cart_generation()
                 parsed = await parse_recent_orders(
-                    while_wanted(picnic, deadline.wait), ass3_picnic.RECENT_DELIVERIES, keep_unread=True
+                    while_wanted(picnic, deadline.wait), ass3_picnic.RECENT_DELIVERIES
                 )
             self._kept["orders"] = asked_at, generation, parsed
             return parsed

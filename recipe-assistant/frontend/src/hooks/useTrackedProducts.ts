@@ -14,10 +14,17 @@ import type {
   ResolvePreview,
   PromoteBarcodeResponse,
 } from "../types";
+import { errorText, isRefusal } from "../utils/format";
+import { fillCart } from "./usePicnicCart";
+
+/** A rule whose stock is below its minimum fills the cart as soon as it is
+ *  saved. Steps: find the product, read cart and deliveries, add. */
+const saveRule = (request: () => Promise<TrackedProduct>) =>
+  fillCart(5, request, (rule) => rule.below_threshold);
 
 export function useTrackedProducts() {
   const [items, setItems] = useState<TrackedProduct[]>([]);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
   const refetch = useCallback(async () => {
@@ -28,7 +35,7 @@ export function useTrackedProducts() {
     } catch (e) {
       // 503 when Picnic is disabled → render as empty state
       setItems([]);
-      setError(e instanceof Error ? e.message : "Fehler");
+      setError(errorText(e));
     } finally {
       setLoading(false);
     }
@@ -38,28 +45,28 @@ export function useTrackedProducts() {
     refetch();
   }, [refetch]);
 
-  const create = async (data: TrackedProductCreate) => {
-    const result = await createTrackedProduct(data);
-    await refetch();
-    return result;
+  /** Unless the change was clearly refused, it may have got through: the rules
+   *  are read again, without a spinner, which would close the open form. */
+  const change = async <R>(request: Promise<R>): Promise<R> => {
+    try {
+      const result = await request;
+      await refetch();
+      return result;
+    } catch (e) {
+      if (!isRefusal(e)) void listTrackedProducts().then(setItems, () => undefined);
+      throw e;
+    }
   };
 
-  const update = async (barcode: string, data: TrackedProductUpdate) => {
-    const result = await updateTrackedProduct(barcode, data);
-    await refetch();
-    return result;
-  };
+  const create = (data: TrackedProductCreate) => change(saveRule(() => createTrackedProduct(data)));
 
-  const remove = async (barcode: string) => {
-    await deleteTrackedProduct(barcode);
-    await refetch();
-  };
+  const update = (barcode: string, data: TrackedProductUpdate) =>
+    change(saveRule(() => updateTrackedProduct(barcode, data)));
 
-  const promote = async (synthBarcode: string, newBarcode: string): Promise<PromoteBarcodeResponse> => {
-    const result = await promoteTrackedProductBarcode(synthBarcode, newBarcode);
-    await refetch();
-    return result;
-  };
+  const remove = (barcode: string) => change(deleteTrackedProduct(barcode));
+
+  const promote = (synthBarcode: string, newBarcode: string): Promise<PromoteBarcodeResponse> =>
+    change(promoteTrackedProductBarcode(synthBarcode, newBarcode));
 
   return { items, loading, error, refetch, create, update, remove, promote };
 }

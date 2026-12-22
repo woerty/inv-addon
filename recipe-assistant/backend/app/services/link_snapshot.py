@@ -21,7 +21,7 @@ from app.services.ass3_essen import berlin_today
 from app.services.ass3_pflege import foods_payload
 from app.services.ass3_vorrat import places_payload
 from app.services.groomer.acts import open_count
-from app.services.inventory_ops import logged_quantities, logged_since
+from app.services.inventory_ops import logged_quantities, logged_since, utc_text
 from app.services.picnic.catalog import image_urls_by_ean
 from app.services.picnic.client import PicnicClientProtocol
 from app.services.picnic.ean_links import rule_stock
@@ -37,10 +37,10 @@ def _iso(value: datetime | None) -> str | None:
 
 async def build_history(db: AsyncSession, *, now: datetime | None = None) -> list[dict[str, Any]]:
     """Inventory log of the last 48 h, newest first, at most 300 entries."""
-    logged_at, recent = logged_since(db, (now or datetime.now(UTC)) - HISTORY_WINDOW)
+    at, recent = logged_since(db, (now or datetime.now(UTC)) - HISTORY_WINDOW)
     rows = (
         await db.execute(
-            select(InventoryLog, logged_at, InventoryItem.name)
+            select(InventoryLog, at, InventoryItem.name)
             .outerjoin(InventoryItem, InventoryItem.barcode == InventoryLog.barcode)
             .where(recent)
             .order_by(InventoryLog.timestamp.desc(), InventoryLog.id.desc())
@@ -48,14 +48,12 @@ async def build_history(db: AsyncSession, *, now: datetime | None = None) -> lis
         )
     ).all()
     history = []
-    for entry, at, current_name in rows:
+    for entry, moment, current_name in rows:
         before, after = logged_quantities(entry)
-        if at.tzinfo is None:
-            at = at.replace(tzinfo=UTC)
         history.append(
             {
                 "id": entry.id,
-                "at": at.astimezone(UTC).isoformat(timespec="seconds"),
+                "at": utc_text(moment),
                 "barcode": entry.barcode,
                 # Kept on the entry, so a scanned-out-and-deleted item keeps its name.
                 "name": entry.name or current_name,

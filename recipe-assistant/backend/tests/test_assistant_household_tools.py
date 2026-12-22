@@ -403,7 +403,7 @@ async def test_consumption_counts_removals_and_purchases(ctx, db):
     await _add(
         db,
         InventoryItem(barcode="4001", name="Oatly Hafermilch", quantity=4, storage_location=fridge),
-        PicnicEanLink(ean="4001", picnic_id="s1"),
+        PicnicEanLink(ean="4001", picnic_id="s1"), PicnicProduct(picnic_id="s1", name="x", last_price_cents=149),
         TrackedProduct(barcode="picnic:s1", picnic_id="s1", name="Hafermilch", min_quantity=2,
                        target_quantity=6),
         _log("scan-in", 3, 0, 1), _log("scan-in", 13, 3, 4),
@@ -415,6 +415,7 @@ async def test_consumption_counts_removals_and_purchases(ctx, db):
 
     assert found == {"days": 42, "note": "", "products": [{
         "barcodes": ["4001"], "name": "Oatly Hafermilch", "picnic_id": "s1",
+        "price_cents": 149, "available": True,
         "consumed": 3, "bought": 2, "purchase_dates": ["2026-12-03", "2026-12-13"],
         "avg_days_between_purchases": 10.0,
         "last_consumed": "2026-12-18", "last_bought": "2026-12-13",
@@ -458,6 +459,43 @@ async def test_consumption_counts_packs_and_old_entries_without_quantities(ctx, 
     assert (product["consumed"], product["bought"]) == (3, 4)
     assert product["purchase_dates"] == ["2026-12-07"]
     assert product["avg_days_between_purchases"] is None
+
+
+async def test_entries_from_before_the_log_had_quantities_say_them_in_words(ctx, db):
+    """As the dashboard and the apps read them: inventory_ops.logged_quantities."""
+    def old(action: str, day: int, details: str) -> InventoryLog:
+        entry = _log(action, day)
+        entry.details = details
+        return entry
+    await _add(db, old("remove", 5, "quantity: 6 → 3"), old("scan-out", 6, "removed last item"),
+               old("add", 7, "quantity: 0 → 4"), old("scan-in", 8, "qty → 5"),
+               old("delete", 9, "quantity: 5 → 0"))
+    (product,) = (await get_consumption(ctx, ConsumptionArgs()))["products"]
+    assert (product["consumed"], product["bought"]) == (3 + 1, 4 + 1)
+
+
+async def test_a_barcode_is_the_product_its_link_says(ctx, db):
+    """The catalog may still have it at another one (ean_links.stored_picnic_id)."""
+    await _add(
+        db,
+        InventoryItem(barcode="4001", name="Butter", quantity=2, category="Tierbedarf"),
+        PicnicProduct(picnic_id="s1", ean="4001", name="Milch", last_price_cents=109),
+        PicnicProduct(picnic_id="s2", name="Butter", last_price_cents=219, unit_quantity="250 g"),
+        PicnicEanLink(ean="4001", picnic_id="s2", source="paired"),
+        TrackedProduct(barcode="4009", picnic_id="s2", name="Butter", min_quantity=1, target_quantity=3),
+        TrackedProduct(barcode="4008", picnic_id="s1", name="Milch", min_quantity=7, target_quantity=8),
+        _log("scan-out", 5, 3, 2),
+    )
+    (product,) = (await get_consumption(ctx, ConsumptionArgs()))["products"]
+    assert (product["picnic_id"], product["price_cents"]) == ("s2", 219)
+    assert product["rule"] == {"min": 1, "target": 3}
+
+    (food,) = (await get_cat_food(ctx, CatFoodArgs()))["stock_candidates"]
+    assert (food["picnic_id"], food["unit_quantity"], food["price_cents"]) == ("s2", "250 g", 219)
+
+    await _chili(db)            # three packs of s1
+    (need,) = (await get_needs(ctx, NeedsArgs(start=MONDAY, end=SUNDAY)))["items"]
+    assert (need["picnic_id"], need["stock"]) == ("s1", 0)
 
 
 async def test_the_last_piece_counts_as_consumed_a_clean_up_does_not(ctx, db):
@@ -517,6 +555,20 @@ async def test_consumption_never_reports_less_than_nothing(ctx, db):
     assert candidate["quantity"] == 0
 
 
+async def test_consumption_says_what_a_product_last_cost_and_whether_there_is_any(ctx, db):
+    await _add(
+        db, *(_log("scan-out", 18, 2, 1, barcode=barcode, name=barcode) for barcode in "abcde"),
+        *(PicnicEanLink(ean=barcode, picnic_id=f"s-{barcode}") for barcode in "abcd"),
+        *(PicnicProduct(picnic_id=f"s-{barcode}", name=barcode, last_price_cents=price)
+          for barcode, price in (("a", 109), ("b", UNAVAILABLE_PRICE_CENTS), ("c", None))),
+    )
+    found = await get_consumption(ctx, ConsumptionArgs())
+    assert [(p["name"], p["price_cents"], p["available"]) for p in found["products"]] == [
+        ("a", 109, True), ("b", None, False), ("c", None, True),
+        ("d", None, None), ("e", None, None),               # not in the catalog: nobody knows
+    ]
+
+
 async def test_consumption_filters_by_product(ctx, db):
     await _add(db, InventoryItem(barcode="4002", name="Oatly Barista", quantity=1),
                _log("scan-out", 5), _log("scan-out", 6, barcode="4002", name="Hafermilch Barista"),
@@ -539,7 +591,8 @@ async def test_consumption_tells_a_product_that_did_not_move_from_an_unknown_one
     assert (await get_consumption(ctx, ConsumptionArgs()))["products"] == []
     found = await get_consumption(ctx, ConsumptionArgs(product="linsen"))
     assert found == {"days": 42, "note": "", "products": [{
-        "barcodes": ["4001"], "name": "Linsen", "picnic_id": None, "consumed": 0, "bought": 0,
+        "barcodes": ["4001"], "name": "Linsen", "picnic_id": None, "price_cents": None, "available": None,
+        "consumed": 0, "bought": 0,
         "purchase_dates": [], "avg_days_between_purchases": None, "last_consumed": None,
         "last_bought": None, "stock": 3, "location": "Vorrat", "rule": None, "days_left_estimate": None,
     }]}
@@ -624,14 +677,19 @@ async def test_cat_food_finds_stock_by_category_or_similar_name(ctx, db):
         InventoryItem(barcode="4", name="Butter", quantity=1, category="Milchprodukte & Eier"),
         InventoryItem(barcode="5", name="Erdnussbutter crunchy", quantity=1, category="Frühstück & Aufstriche"),
         PicnicEanLink(ean="1", picnic_id="s1"),
-        PicnicProduct(picnic_id="s1", name="Felix Gelee", unit_quantity="12 x 85 g"),
+        PicnicProduct(picnic_id="s1", name="Felix Gelee", unit_quantity="12 x 85 g", last_price_cents=749),
     )
-    assert (await get_cat_food(ctx, CatFoodArgs()))["stock_candidates"] == [
-        {"barcode": "2", "picnic_id": None, "name": "Katzenstreu", "quantity": 0, "unit_quantity": None,
-         "category": "Tierbedarf"},
-        {"barcode": "1", "picnic_id": "s1", "name": "FELIX So gut wie es aussieht", "quantity": 2,
-         "unit_quantity": "12 x 85 g", "category": "Unbekannt"},
-    ]
+    async def in_stock() -> list[dict]:
+        return (await get_cat_food(ctx, CatFoodArgs()))["stock_candidates"]
+    litter = {"barcode": "2", "picnic_id": None, "name": "Katzenstreu", "quantity": 0, "unit_quantity": None,
+              "price_cents": None, "available": None, "category": "Tierbedarf"}
+    felix = {"barcode": "1", "picnic_id": "s1", "name": "FELIX So gut wie es aussieht", "quantity": 2,
+             "unit_quantity": "12 x 85 g", "price_cents": 749, "available": True, "category": "Unbekannt"}
+    assert await in_stock() == [litter, felix]
+
+    (await db.get_one(PicnicProduct, "s1")).last_price_cents = UNAVAILABLE_PRICE_CENTS
+    await db.commit()
+    assert await in_stock() == [litter, felix | {"price_cents": None, "available": False}]
 
 
 async def test_cat_food_finds_what_is_on_its_way_in_the_kept_orders(ctx, db):

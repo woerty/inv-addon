@@ -1,427 +1,437 @@
-import { useCallback, useDeferredValue, useMemo, useRef, useState } from "react";
-import { useNavigate } from "react-router-dom";
+import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import {
   Box,
   Button,
-  Dialog,
-  DialogActions,
-  DialogContent,
-  DialogTitle,
-  Paper,
-  Table,
-  TableBody,
-  TableCell,
-  TableContainer,
-  TableHead,
-  TableRow,
-  TableSortLabel,
+  IconButton,
+  InputAdornment,
+  ListItemIcon,
+  Menu,
+  MenuItem,
   TextField,
-  Typography,
+  useMediaQuery,
 } from "@mui/material";
-import FileDownloadIcon from "@mui/icons-material/FileDownload";
-import FileUploadIcon from "@mui/icons-material/FileUpload";
-import ImageSearchIcon from "@mui/icons-material/ImageSearch";
-import RefreshIcon from "@mui/icons-material/Refresh";
+import { useTheme } from "@mui/material/styles";
+import AddIcon from "@mui/icons-material/Add";
+import ClearIcon from "@mui/icons-material/Clear";
+import HandymanIcon from "@mui/icons-material/Handyman";
+import InventoryIcon from "@mui/icons-material/Inventory2";
 import LocalGroceryStoreIcon from "@mui/icons-material/LocalGroceryStore";
-import PrintIcon from "@mui/icons-material/Print";
-import AddCircleOutlineIcon from "@mui/icons-material/AddCircleOutline";
-import { useInventory } from "../hooks/useInventory";
+import MoreVertIcon from "@mui/icons-material/MoreVert";
+import SearchIcon from "@mui/icons-material/Search";
+import SearchOffIcon from "@mui/icons-material/SearchOff";
+import { Link, useSearchParams } from "react-router-dom";
+import { getStorageLocations, relookupBarcode } from "../api/client";
+import { useConfirm } from "../components/common/ConfirmProvider";
+import EmptyState from "../components/common/EmptyState";
+import ErrorState from "../components/common/ErrorState";
+import LoadingState from "../components/common/LoadingState";
+import CustomProductDialog, { type CustomProduct } from "../components/inventory/CustomProductDialog";
+import InventoryFilters from "../components/inventory/InventoryFilters";
+import InventoryList from "../components/inventory/InventoryList";
+import InventoryTable from "../components/inventory/InventoryTable";
+import ItemSheet, { type InventoryUpdate } from "../components/inventory/ItemSheet";
+import { byText, categoriesOf, isSort, placesOf, viewOf, type RowProps, type View } from "../components/inventory/stock";
+import { GuardedLink } from "../components/layout/LeaveGuard";
+import PageBody from "../components/layout/PageBody";
 import { useNotification } from "../components/NotificationProvider";
+import { toISO } from "../components/planner/plannerUtils";
 import { useRegisterRefresh } from "../components/RefreshProvider";
-import { exportData, importData, relookupBarcode, relookupAllUnknown, backfillImages, barcodeSheetUrl } from "../api/client";
+import TrackedProductForm from "../components/tracked/TrackedProductForm";
+import { isQuantityChanged, useAmounts, useInventory } from "../hooks/useInventory";
 import { usePicnicStatus } from "../hooks/usePicnic";
 import { usePicnicPendingOrders } from "../hooks/usePicnicOrders";
+import { useRead } from "../hooks/useRead";
 import { useTrackedProducts } from "../hooks/useTrackedProducts";
-import InventoryRow, { type InventoryUpdate } from "../components/inventory/InventoryRow";
-import TrackedProductForm from "../components/tracked/TrackedProductForm";
+import { useNow } from "../hooks/whileVisible";
+import { SCAN_PATH } from "../routes";
 import type { InventoryItem, TrackedProduct } from "../types";
+import { errorText } from "../utils/format";
 
-type SortKey = "name" | "quantity" | "category" | "barcode" | "added_date";
-type Order = "asc" | "desc";
+/** A longer list is shown in steps, so that typing stays quick. */
+const WHOLE_LIST = 150;
+const STEP = 100;
+/** The address follows the search once nobody has typed for this long. */
+const TYPING_MS = 300;
 
-const collator = new Intl.Collator("de", { sensitivity: "base", numeric: true });
-
-const compareBy = (key: SortKey) => (a: InventoryItem, b: InventoryItem): number => {
-  if (key === "quantity") return a.quantity - b.quantity;
-  return collator.compare(a[key] ?? "", b[key] ?? "");
+/** What is chosen stands in the address: going back and reloading keep it. */
+const PARAMS: Record<keyof View, string> = {
+  place: "ort",
+  category: "kat",
+  search: "q",
+  sort: "sort",
+  hideEmpty: "leere",
 };
 
-const COLUMNS: { key: SortKey; label: string }[] = [
-  { key: "name", label: "Name" },
-  { key: "barcode", label: "Barcode" },
-  { key: "quantity", label: "Menge" },
-  { key: "category", label: "Kategorie" },
-  { key: "added_date", label: "Hinzugefügt" },
-];
+function useView() {
+  const [params, setParams] = useSearchParams();
+  const sort = params.get(PARAMS.sort);
+  const place = params.get(PARAMS.place) ?? "";
+  const category = params.get(PARAMS.category) ?? "";
+  const search = params.get(PARAMS.search) ?? "";
+  const hideEmpty = params.get(PARAMS.hideEmpty) === "aus";
 
+  const change = useCallback(
+    (part: Partial<View>) =>
+      setParams(
+        (before) => {
+          const next = new URLSearchParams(before);
+          for (const [key, value] of Object.entries(part)) {
+            const text = value === true ? "aus" : value || "";
+            if (text && !(key === "sort" && text === "name")) next.set(PARAMS[key as keyof View], text);
+            else next.delete(PARAMS[key as keyof View]);
+          }
+          return next;
+        },
+        { replace: true }
+      ),
+    [setParams]
+  );
+
+  // The field is ahead of the address while somebody types.
+  const [typed, setTyped] = useState(search);
+  const written = useRef(search);
+  useEffect(() => {
+    if (search === written.current) return;
+    written.current = search; // changed from elsewhere, e.g. by a tap on "Vorrat"
+    setTyped(search);
+  }, [search]);
+  useEffect(() => {
+    if (typed === written.current) return;
+    const timer = window.setTimeout(() => {
+      written.current = typed;
+      change({ search: typed });
+    }, TYPING_MS);
+    return () => window.clearTimeout(timer);
+  }, [typed, change]);
+
+  const shown = useDeferredValue(typed);
+  const view = useMemo<View>(
+    () => ({ place, category, search: shown, sort: isSort(sort) ? sort : "name", hideEmpty }),
+    [place, category, shown, sort, hideEmpty]
+  );
+  const reset = () => {
+    written.current = "";
+    setTyped("");
+    change({ place: "", category: "", search: "", hideEmpty: false });
+  };
+  return { view, typed, setTyped, change, reset };
+}
+
+/** What is in the house: find it, count it, and everything else about an
+ *  article in its sheet. */
 const InventoryPage = () => {
-  const inventory = useInventory();
-  const { items, loading, refetch, update: updateItem, delete: deleteItem } = inventory;
+  const theme = useTheme();
+  const wide = useMediaQuery(theme.breakpoints.up("md"), { noSsr: true });
   const { notify } = useNotification();
-  const { status: picnicStatus } = usePicnicStatus();
-  const navigate = useNavigate();
+  const confirm = useConfirm();
+  const today = toISO(useNow());
 
-  const trackedProducts = useTrackedProducts();
-  // A rule covers every EAN of its Picnic product, not just its own barcode.
-  const trackedByBarcode = useMemo(() => {
-    const map = new Map<string, TrackedProduct>();
-    for (const tp of trackedProducts.items) {
-      for (const barcode of [tp.barcode, ...tp.inventory_barcodes]) map.set(barcode, tp);
-    }
-    return map;
-  }, [trackedProducts.items]);
-
-  const { quantityMap: orderQuantities } = usePicnicPendingOrders();
-  const barcodeToOrderQty = useMemo(() => {
-    const map: Record<string, number> = {};
-    for (const tp of trackedProducts.items) {
-      const qty = orderQuantities[tp.picnic_id];
-      if (tp.picnic_id && qty) {
-        for (const barcode of [tp.barcode, ...tp.inventory_barcodes]) map[barcode] = qty;
-      }
-    }
-    return map;
-  }, [trackedProducts.items, orderQuantities]);
-
-  const [trackedFormOpen, setTrackedFormOpen] = useState(false);
-  const [trackedFormBarcode, setTrackedFormBarcode] = useState("");
-  const [trackedFormExisting, setTrackedFormExisting] = useState<
-    TrackedProduct | undefined
-  >(undefined);
-
-  const [customOpen, setCustomOpen] = useState(false);
-  const [customName, setCustomName] = useState("");
-  const [customCategory, setCustomCategory] = useState("");
-  const [customLocation, setCustomLocation] = useState("");
-
-  const handleCreateCustom = async () => {
-    if (!customName.trim()) return;
-    try {
-      await inventory.createCustom({
-        name: customName.trim(),
-        category: customCategory.trim() || undefined,
-        storage_location: customLocation.trim() || undefined,
-      });
-      notify(`Eigenes Produkt "${customName.trim()}" angelegt`, "success");
-      setCustomOpen(false);
-      setCustomName("");
-      setCustomCategory("");
-      setCustomLocation("");
-    } catch (e) {
-      notify(e instanceof Error ? e.message : "Fehler beim Anlegen", "error");
-    }
-  };
-
-  const handleToggleSheet = useCallback(async (barcode: string, value: boolean) => {
-    try {
-      await updateItem(barcode, { include_in_sheet: value });
-    } catch (e) {
-      notify(e instanceof Error ? e.message : "Fehler", "error");
-    }
-  }, [updateItem, notify]);
-
-  const openTrackedForm = useCallback((barcode: string, existing?: TrackedProduct) => {
-    setTrackedFormBarcode(barcode);
-    setTrackedFormExisting(existing);
-    setTrackedFormOpen(true);
-  }, []);
-
-  const fileInputRef = useRef<HTMLInputElement>(null);
-
-  const handleExport = async () => {
-    try {
-      const blob = await exportData();
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = `inventar-backup-${new Date().toISOString().slice(0, 10)}.json`;
-      a.click();
-      URL.revokeObjectURL(url);
-      notify("Export heruntergeladen", "success");
-    } catch (e) {
-      notify(e instanceof Error ? e.message : "Export fehlgeschlagen", "error");
-    }
-  };
-
-  const handleImport = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    try {
-      const result = await importData(file);
-      notify(result.message, "success");
-      refetch();
-    } catch (err) {
-      notify(err instanceof Error ? err.message : "Import fehlgeschlagen", "error");
-    }
-    if (fileInputRef.current) fileInputRef.current.value = "";
-  };
-
-  const handleRelookupAll = async () => {
-    try {
-      const result = await relookupAllUnknown();
-      notify(result.message, result.updated > 0 ? "success" : "info");
-      if (result.updated > 0) refetch();
-    } catch (e) {
-      notify(e instanceof Error ? e.message : "Fehler", "error");
-    }
-  };
-
-  const handleBackfillImages = async () => {
-    try {
-      const result = await backfillImages();
-      const d = result.diagnostics;
-      const detail = d
-        ? ` (Picnic GTIN: ${d.gtin_hit ?? 0}/${d.total ?? 0}, Search-Match: ${d.search_match ?? 0}, OFF: ${d.off_hit ?? 0}, Fehler: ${(d.gtin_err ?? 0) + (d.search_err ?? 0)})`
-        : "";
-      notify(result.message + detail, result.updated > 0 ? "success" : "info");
-      if (result.updated > 0) refetch();
-    } catch (e) {
-      notify(e instanceof Error ? e.message : "Fehler", "error");
-    }
-  };
-
-  const handleRelookup = useCallback(async (barcode: string) => {
-    try {
-      const result = await relookupBarcode(barcode);
-      notify(result.message, result.updated ? "success" : "info");
-      if (result.updated) refetch();
-    } catch (e) {
-      notify(e instanceof Error ? e.message : "Fehler", "error");
-    }
-  }, [refetch, notify]);
-
+  const { items, loading, error, refetch, update, delete: deleteItem, createCustom } = useInventory();
+  const places = useRead(getStorageLocations);
+  const rules = useTrackedProducts();
+  const { status: picnic } = usePicnicStatus();
+  const { quantityMap } = usePicnicPendingOrders();
   useRegisterRefresh(refetch);
 
-  // Search and sort run client-side over the full list: no request per
-  // keystroke, and a refetch can never drop the active filter.
-  const [search, setSearch] = useState("");
-  const [sortBy, setSortBy] = useState<SortKey>("name");
-  const [order, setOrder] = useState<Order>("asc");
-  const deferredSearch = useDeferredValue(search);
+  const { view, typed, setTyped, change, reset } = useView();
 
-  const visibleItems = useMemo(() => {
-    const needle = deferredSearch.trim().toLocaleLowerCase("de");
-    const filtered = needle
-      ? items.filter(
-          (i) =>
-            i.name.toLocaleLowerCase("de").includes(needle) ||
-            (i.category ?? "").toLocaleLowerCase("de").includes(needle),
-        )
-      : [...items];
-    const cmp = compareBy(sortBy);
-    const dir = order === "asc" ? 1 : -1;
-    return filtered.sort((a, b) => dir * cmp(a, b) || a.id - b.id);
-  }, [items, deferredSearch, sortBy, order]);
+  // --- Amounts ---
 
-  const handleSort = (key: SortKey) => {
-    setOrder(sortBy === key && order === "asc" ? "desc" : "asc");
-    setSortBy(key);
-  };
+  const amountFailed = useCallback(
+    (_: string, e: unknown) => notify(errorText(e, "Die Menge ließ sich nicht speichern"), "error"),
+    [notify]
+  );
+  const { amounts, change: changeAmount } = useAmounts(update, amountFailed);
+  // Amounts from before they were changed in this view; another view, another map.
+  const held = useMemo(() => ({ view, amounts: new Map<string, number>() }), [view]).amounts;
+  const onAmount = useCallback(
+    (item: InventoryItem, amount: number) => {
+      if (!held.has(item.barcode)) held.set(item.barcode, item.quantity);
+      changeAmount(item.barcode, amount, item.quantity);
+    },
+    [held, changeAmount]
+  );
 
-  const handleSave = useCallback(async (barcode: string, data: InventoryUpdate) => {
+  // --- What is shown ---
+
+  // A rule covers every barcode of its Picnic product, not just its own. Its
+  // stock is counted here: the rules are not read again after each change.
+  const byBarcode = useMemo(() => {
+    const quantities = new Map(items.map((item) => [item.barcode, item.quantity]));
+    const map = new Map<string, { rule: TrackedProduct; onOrder: number }>();
+    for (const rule of rules.items) {
+      const barcodes = [...new Set([rule.barcode, ...rule.inventory_barcodes])];
+      const stock = barcodes.reduce((sum, barcode) => sum + (quantities.get(barcode) ?? 0), 0);
+      const current =
+        stock === rule.current_quantity
+          ? rule
+          : { ...rule, current_quantity: stock, below_threshold: stock < rule.min_quantity };
+      for (const barcode of barcodes) map.set(barcode, { rule: current, onOrder: quantityMap[rule.picnic_id] ?? 0 });
+    }
+    return map;
+  }, [items, rules.items, quantityMap]);
+
+  const categories = useMemo(() => categoriesOf(items), [items]);
+  const usedPlaces = useMemo(() => placesOf(items), [items]);
+  const allPlaces = useMemo(
+    () => [...new Set([...usedPlaces, ...(places.data ?? []).map(({ name }) => name)])].sort(byText),
+    [usedPlaces, places.data]
+  );
+  const passing = useMemo(() => viewOf(items, view, held), [items, view, held]);
+
+  // Another view starts at its beginning.
+  const [steps, setSteps] = useState({ view, shown: STEP });
+  const limit = passing.length <= WHOLE_LIST ? passing.length : steps.view === view ? steps.shown : STEP;
+
+  // --- The sheet, and what it does ---
+
+  const [sheet, setSheet] = useState({ barcode: "", opened: 0, open: false });
+  const onOpen = useCallback(
+    ({ barcode }: InventoryItem) => setSheet(({ opened }) => ({ barcode, opened: opened + 1, open: true })),
+    []
+  );
+  const closeSheet = () => setSheet((before) => ({ ...before, open: false }));
+  const inSheet = items.find(({ barcode }) => barcode === sheet.barcode);
+
+  const save = async (item: InventoryItem, changes: InventoryUpdate) => {
     try {
-      const result = await updateItem(barcode, data);
-      notify(result.message, "success");
+      await update(item.barcode, changes);
+      if (changes.storage_location) void places.load();
+      notify(`„${changes.name ?? item.name}“ gespeichert`, "success");
       return true;
     } catch (e) {
-      notify(e instanceof Error ? e.message : "Fehler beim Aktualisieren", "error");
+      if (isQuantityChanged(e)) return errorText(e);
+      notify(errorText(e, `„${item.name}“ ließ sich nicht speichern`), "error");
       return false;
     }
-  }, [updateItem, notify]);
+  };
 
-  const handleDelete = useCallback(async (barcode: string) => {
-    if (!window.confirm("Artikel wirklich löschen?")) return;
+  const remove = async (item: InventoryItem) => {
+    const sure = await confirm({
+      title: "Artikel löschen?",
+      text: `„${item.name}“ wird aus dem Vorrat gelöscht. Ist er nur aufgebraucht, reicht die Menge 0.`,
+      confirmLabel: "Löschen",
+      danger: true,
+    });
+    if (!sure) return false;
     try {
-      const result = await deleteItem(barcode);
-      notify(result.message, "success");
+      await deleteItem(item.barcode);
+      notify(`„${item.name}“ gelöscht`, "success");
+      return true;
     } catch (e) {
-      notify(e instanceof Error ? e.message : "Fehler beim Löschen", "error");
+      notify(errorText(e, `„${item.name}“ ließ sich nicht löschen`), "error");
+      return false;
     }
-  }, [deleteItem, notify]);
+  };
+
+  const lookUp = async (item: InventoryItem) => {
+    try {
+      const { message, updated } = await relookupBarcode(item.barcode);
+      notify(message, updated ? "success" : "info");
+      if (updated) await refetch();
+    } catch (e) {
+      notify(errorText(e, "Das Nachschlagen ging nicht"), "error");
+    }
+  };
+
+  const [ruleForm, setRuleForm] = useState({ open: false, barcode: "" });
+  const openRule = useCallback((barcode: string) => setRuleForm({ open: true, barcode }), []);
+  // Without Picnic there are no rules. Until that is known they are offered.
+  const onRule = picnic?.enabled === false ? undefined : openRule;
+  const rule = byBarcode.get(ruleForm.barcode)?.rule;
+
+  const [menu, setMenu] = useState<Element | null>(null);
+  const [creating, setCreating] = useState(false);
+  const create = async (product: CustomProduct) => {
+    try {
+      await createCustom(product);
+      notify(`„${product.name}“ angelegt`, "success");
+      return true;
+    } catch (e) {
+      notify(errorText(e, `„${product.name}“ ließ sich nicht anlegen`), "error");
+      return false;
+    }
+  };
+
+  const rows: RowProps[] = passing.slice(0, limit).map((item) => {
+    const known = byBarcode.get(item.barcode);
+    return {
+      item,
+      amount: amounts.get(item.barcode) ?? item.quantity,
+      before: held.get(item.barcode) ?? item.quantity,
+      tracked: known?.rule,
+      onOrder: known?.onOrder ?? 0,
+      today,
+      onAmount,
+      onOpen,
+    };
+  });
 
   return (
-    <Paper variant="outlined" sx={{ p: 3, m: { xs: 1, md: 2 }, borderRadius: 3 }}>
-      <Typography variant="h4" gutterBottom>
-        Inventarverwaltung
-      </Typography>
-      <Box sx={{ display: "flex", gap: 1, mb: 2, flexWrap: "wrap" }}>
-        <Button
-          variant="outlined"
+    <PageBody>
+      <Box sx={{ display: "flex", alignItems: "center", gap: 1, mb: 1 }}>
+        <TextField
+          fullWidth
           size="small"
-          startIcon={<FileDownloadIcon />}
-          onClick={handleExport}
-        >
-          Export
-        </Button>
-        <Button
-          variant="outlined"
-          size="small"
-          startIcon={<FileUploadIcon />}
-          onClick={() => fileInputRef.current?.click()}
-        >
-          Import
-        </Button>
-        <input
-          ref={fileInputRef}
-          type="file"
-          accept=".json"
-          hidden
-          onChange={handleImport}
+          placeholder="Name, Kategorie, Barcode"
+          value={typed}
+          onChange={(e) => setTyped(e.target.value)}
+          slotProps={{
+            htmlInput: { "aria-label": "Vorrat durchsuchen", enterKeyHint: "search" },
+            input: {
+              sx: { minHeight: 44, pr: 0 },
+              startAdornment: (
+                <InputAdornment position="start">
+                  <SearchIcon fontSize="small" />
+                </InputAdornment>
+              ),
+              endAdornment: typed && (
+                <IconButton onClick={() => setTyped("")} aria-label="Suche leeren" sx={{ width: 44, height: 44 }}>
+                  <ClearIcon fontSize="small" />
+                </IconButton>
+              ),
+            },
+          }}
         />
         <Button
           variant="outlined"
-          size="small"
-          startIcon={<AddCircleOutlineIcon />}
-          onClick={() => setCustomOpen(true)}
+          onClick={() => setCreating(true)}
+          aria-label="Eigenes Produkt anlegen"
+          sx={{ minWidth: 44, minHeight: 44, px: { xs: 0, md: 2 }, gap: 1, flexShrink: 0 }}
         >
-          Eigenes Produkt anlegen
+          <AddIcon />
+          <Box component="span" sx={{ display: { xs: "none", md: "inline" } }}>
+            Eigenes Produkt
+          </Box>
         </Button>
-        <Button
-          variant="outlined"
-          size="small"
-          startIcon={<PrintIcon />}
-          component="a"
-          href={barcodeSheetUrl()}
-          target="_blank"
-          rel="noopener"
+        <IconButton
+          aria-label="Weitere Aktionen"
+          aria-haspopup="menu"
+          aria-expanded={menu !== null}
+          onClick={(e) => setMenu(e.currentTarget)}
+          sx={{ width: 44, height: 44, mr: { xs: -1, md: 0 } }}
         >
-          Barcode-Blatt herunterladen
-        </Button>
-        {items.some((i) => i.name === "Unbekanntes Produkt") && (
-          <Button
-            variant="outlined"
-            size="small"
-            color="warning"
-            startIcon={<RefreshIcon />}
-            onClick={handleRelookupAll}
-          >
-            Unbekannte nachschlagen
-          </Button>
-        )}
-        {items.some((i) => !i.image_url) && (
-          <Button
-            variant="outlined"
-            size="small"
-            startIcon={<ImageSearchIcon />}
-            onClick={handleBackfillImages}
-          >
-            Bilder nachschlagen
-          </Button>
-        )}
-        {picnicStatus?.enabled && (
-          <Button
-            variant="outlined"
-            size="small"
-            startIcon={<LocalGroceryStoreIcon />}
-            onClick={() => navigate("/picnic", { state: { tab: "orders" } })}
-          >
-            Picnic-Bestellung importieren
-          </Button>
-        )}
+          <MoreVertIcon />
+        </IconButton>
+        <Menu anchorEl={menu} open={menu !== null} onClose={() => setMenu(null)} onClick={() => setMenu(null)}>
+          {picnic?.enabled && (
+            <MenuItem component={GuardedLink} to="/einkauf/bestellungen" sx={{ minHeight: 48 }}>
+              <ListItemIcon>
+                <LocalGroceryStoreIcon fontSize="small" />
+              </ListItemIcon>
+              Lieferung einbuchen
+            </MenuItem>
+          )}
+          <MenuItem component={GuardedLink} to="/werkzeuge" sx={{ minHeight: 48 }}>
+            <ListItemIcon>
+              <HandymanIcon fontSize="small" />
+            </ListItemIcon>
+            Werkzeuge
+          </MenuItem>
+        </Menu>
       </Box>
-      <TextField
-        label="Suche nach Name oder Kategorie"
-        variant="outlined"
-        fullWidth
-        margin="normal"
-        value={search}
-        onChange={(e) => setSearch(e.target.value)}
+
+      {/* With articles on screen: they are older than asked for. */}
+      {error && (
+        <Box sx={{ my: 2 }}>
+          <ErrorState message={error} onRetry={refetch} />
+        </Box>
+      )}
+      {items.length === 0 ? (
+        !error &&
+        (loading ? (
+          <LoadingState />
+        ) : (
+          <EmptyState
+            icon={<InventoryIcon />}
+            title="Der Vorrat ist leer"
+            text="Was gescannt oder angelegt wird, steht hier."
+            action={
+              <Button variant="contained" component={Link} to={SCAN_PATH} sx={{ minHeight: 44 }}>
+                Scannen
+              </Button>
+            }
+          />
+        ))
+      ) : (
+        <>
+          <InventoryFilters
+            view={view}
+            places={usedPlaces}
+            categories={categories}
+            count={passing.length}
+            onChange={change}
+          />
+          {passing.length === 0 ? (
+            <EmptyState
+              icon={<SearchOffIcon />}
+              title="Kein Artikel passt dazu"
+              action={
+                <Button variant="outlined" onClick={reset} sx={{ minHeight: 44 }}>
+                  Filter zurücksetzen
+                </Button>
+              }
+            />
+          ) : wide ? (
+            <InventoryTable rows={rows} sort={view.sort} onSort={(sort) => change({ sort })} onRule={onRule} />
+          ) : (
+            <InventoryList rows={rows} />
+          )}
+          {limit < passing.length && (
+            <Box sx={{ display: "flex", justifyContent: "center", mt: 2 }}>
+              <Button
+                variant="outlined"
+                onClick={() => setSteps({ view, shown: limit + STEP })}
+                sx={{ minHeight: 44 }}
+              >
+                Weitere anzeigen ({passing.length - limit})
+              </Button>
+            </Box>
+          )}
+        </>
+      )}
+
+      {inSheet && (
+        <ItemSheet
+          key={sheet.opened}
+          open={sheet.open}
+          item={inSheet}
+          amount={amounts.get(inSheet.barcode) ?? inSheet.quantity}
+          tracked={byBarcode.get(inSheet.barcode)?.rule}
+          onOrder={byBarcode.get(inSheet.barcode)?.onOrder ?? 0}
+          today={today}
+          categories={categories}
+          places={allPlaces}
+          onClose={closeSheet}
+          onSave={save}
+          onDelete={remove}
+          onLookUp={lookUp}
+          onRule={onRule}
+        />
+      )}
+      <CustomProductDialog
+        open={creating}
+        categories={categories}
+        places={allPlaces}
+        onClose={() => setCreating(false)}
+        onCreate={create}
       />
-      <TableContainer>
-        <Table>
-          <TableHead>
-            <TableRow>
-              {COLUMNS.map((col) => (
-                <TableCell key={col.key}>
-                  <TableSortLabel
-                    active={sortBy === col.key}
-                    direction={sortBy === col.key ? order : "asc"}
-                    onClick={() => handleSort(col.key)}
-                  >
-                    {col.label}
-                  </TableSortLabel>
-                </TableCell>
-              ))}
-              <TableCell>Lagerort</TableCell>
-              <TableCell>Ablaufdatum</TableCell>
-              <TableCell>Auf PDF</TableCell>
-              <TableCell>Aktionen</TableCell>
-              <TableCell>Nachbest.</TableCell>
-            </TableRow>
-          </TableHead>
-          <TableBody>
-            {visibleItems.map((item) => (
-              <InventoryRow
-                key={item.id}
-                item={item}
-                tracked={trackedByBarcode.get(item.barcode)}
-                orderQty={barcodeToOrderQty[item.barcode] ?? 0}
-                onSave={handleSave}
-                onDelete={handleDelete}
-                onToggleSheet={handleToggleSheet}
-                onRelookup={handleRelookup}
-                onOpenTracked={openTrackedForm}
-              />
-            ))}
-            {!loading && visibleItems.length === 0 && (
-              <TableRow>
-                <TableCell colSpan={9} align="center">
-                  Keine Artikel gefunden.
-                </TableCell>
-              </TableRow>
-            )}
-          </TableBody>
-        </Table>
-      </TableContainer>
-      <Dialog open={customOpen} onClose={() => setCustomOpen(false)} fullWidth maxWidth="xs">
-        <DialogTitle>Eigenes Produkt anlegen</DialogTitle>
-        <DialogContent>
-          <TextField
-            autoFocus
-            label="Name"
-            fullWidth
-            margin="normal"
-            value={customName}
-            onChange={(e) => setCustomName(e.target.value)}
-          />
-          <TextField
-            label="Kategorie (optional)"
-            fullWidth
-            margin="normal"
-            value={customCategory}
-            onChange={(e) => setCustomCategory(e.target.value)}
-          />
-          <TextField
-            label="Lagerort (optional)"
-            fullWidth
-            margin="normal"
-            value={customLocation}
-            onChange={(e) => setCustomLocation(e.target.value)}
-          />
-        </DialogContent>
-        <DialogActions>
-          <Button onClick={() => setCustomOpen(false)}>Abbrechen</Button>
-          <Button variant="contained" onClick={handleCreateCustom} disabled={!customName.trim()}>
-            Anlegen
-          </Button>
-        </DialogActions>
-      </Dialog>
       <TrackedProductForm
-        open={trackedFormOpen}
-        mode={trackedFormExisting ? "edit" : "create"}
-        initialBarcode={trackedFormBarcode}
-        existing={trackedFormExisting}
-        onClose={() => setTrackedFormOpen(false)}
+        open={ruleForm.open}
+        mode={rule ? "edit" : "create"}
+        initialBarcode={ruleForm.barcode}
+        existing={rule}
+        onClose={() => setRuleForm((before) => ({ ...before, open: false }))}
         onSubmitCreate={async (data) => {
-          await trackedProducts.create(data);
-          notify("Nachbestellungs-Regel angelegt", "success");
+          await rules.create(data);
+          notify("Nachkauf-Regel angelegt", "success");
         }}
         onSubmitUpdate={async (barcode, data) => {
-          await trackedProducts.update(barcode, data);
-          notify("Nachbestellungs-Regel aktualisiert", "success");
+          await rules.update(barcode, data);
+          notify("Nachkauf-Regel geändert", "success");
         }}
       />
-    </Paper>
+    </PageBody>
   );
 };
 

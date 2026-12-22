@@ -1,22 +1,6 @@
 from unittest.mock import AsyncMock, MagicMock, patch
 
 
-async def test_chat_service_returns_response():
-    from app.services.ai_chat import get_chat_response
-
-    mock_response = MagicMock()
-    mock_response.content = [MagicMock(text="Hier ist ein Rezept für Pfannkuchen.")]
-
-    with patch("app.services.ai_chat.client") as mock_client:
-        mock_client.messages.create = AsyncMock(return_value=mock_response)
-        result = await get_chat_response(
-            messages=[{"role": "user", "content": "Was kann ich mit Mehl machen?"}],
-            system_prompt="Du bist ein Kochassistent.",
-        )
-
-    assert "Pfannkuchen" in result
-
-
 async def test_recipe_service_returns_recipes():
     from app.services.ai_recipes import get_recipe_suggestions
 
@@ -56,3 +40,13 @@ async def test_image_service_returns_url():
         result = await generate_recipe_image("Pfannkuchen")
 
     assert result == "https://example.com/image.png"
+
+
+async def test_recipes_take_the_preferences_of_the_persons(client):
+    await client.post("/api/inventory/custom", json={"name": "Reis", "quantity": 2})
+    sam = (await client.post("/api/persons/", json={"name": "Sam", "preferences": "kein Koriander"})).json()
+    await client.post("/api/persons/", json={"name": "Jonas", "preferences": "scharf"})
+    with patch("app.routers.assistant.get_recipe_suggestions", AsyncMock(return_value=[])) as asked:
+        response = await client.post("/api/assistant/recipes", json={"person_ids": [sam["id"]]})
+    assert (response.status_code, response.json()) == (200, {"recipes": []})
+    asked.assert_awaited_once_with(["Reis"], ["Sam: kein Koriander"])

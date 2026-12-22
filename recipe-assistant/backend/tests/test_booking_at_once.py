@@ -17,7 +17,7 @@ from sqlalchemy import delete, select, text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.config import get_settings
-from app.database import Base, get_db
+from app.database import Base, get_db, get_session_factory
 from app.main import app
 from app.models.groom import GroomLog
 from app.models.inventory import InventoryItem, StorageLocation
@@ -29,6 +29,8 @@ from app.routers.inventory import _opt_picnic_client
 from app.schemas.picnic import ImportDecision
 from app.services import inventory_ops, restock_queue
 from app.services.ass3_link import Ass3Link
+from app.services.assistant.cart_fill import running_fills
+from app.services.assistant.picnic_reads import get_assistant_picnic
 from app.services.dashboard import get_product_detail
 from app.services.groomer import equivalents
 from app.services.groomer import inventory as groomed
@@ -38,6 +40,7 @@ from app.services.picnic.ean_links import SOURCES, link_ean, link_for_update, pa
 from app.services.picnic.import_flow import commit_import_decisions
 from app.services.picnic.pacing import PacedPicnic, pacer
 from app.services.tracked_products import add_rule, lock_rules, resolve_known, rule_for_update
+from tests.assistant_fakes import FakeResponse, FakeStreamingAI, make_env, text as say, tool_use
 from tests.fixtures.picnic.fake_client import FakePicnicClient
 from tests.fixtures.picnic.sample_deliveries import SAMPLE_DELIVERIES_SUMMARY, SAMPLE_DELIVERY_DETAIL
 from tests.groomer_fakes import FakeAI
@@ -231,6 +234,15 @@ async def test_several_delete_the_same_product(sessions, page):
     await _stock(sessions, 2)
     answers = await asyncio.gather(*(page.delete("/api/inventory/b1") for _ in range(AT_ONCE)))
     assert sorted(a.status_code for a in answers) == [200] + [404] * (AT_ONCE - 1)
+
+
+async def test_of_several_who_saw_the_same_amount_one_sets_it(sessions, page):
+    await _stock(sessions, 10)
+    body = {"quantity": 9, "seen_quantity": 10}
+    answers = await asyncio.gather(*(page.put("/api/inventory/b1", json=body) for _ in range(AT_ONCE)))
+    assert sorted(a.status_code for a in answers) == [200] + [409] * (AT_ONCE - 1)
+    assert await _left(sessions) == 9
+    assert [entry[1:] for entry in await _entries(sessions)] == [(10, 9)]
 
 
 async def test_several_scanners_add_the_same_new_product(sessions, page):
@@ -1194,6 +1206,40 @@ async def test_nobody_holds_anything_while_waiting_for_picnic(
 
     asked = [name for name, _ in watched.held]
     assert [name for name in asked if name in asks] == asks, asked
+    assert [entry for entry in watched.held if entry[1]] == []
+
+
+async def test_an_answer_and_its_cart_card_hold_nothing_while_waiting_for_picnic(
+    sessions, watched, rules_page, monkeypatch
+):
+    """The tools of a round share one session, and each may have changed something."""
+    env = make_env(monkeypatch, sessions, os.environ["TEST_POSTGRES_URL"])
+    env.picnic.use(watched)
+    monkeypatch.setitem(app.dependency_overrides, get_session_factory, lambda: sessions)
+    monkeypatch.setitem(app.dependency_overrides, get_assistant_picnic, lambda: env.picnic)
+    watched.search_results["milch"] = [{"items": [{"id": "s1", "name": "Milch", "display_price": 109}]}]
+    card = {"title": "Bestellung", "lines": [{"picnic_id": "s1", "count": 2, "reason": "leer"}]}
+    tools = [
+        ("search_picnic", {"query": "milch"}), ("propose_cart", card), ("get_delivery_history", {"count": 2}),
+        ("get_cart", {}), ("search_picnic", {"query": "reis"}), ("propose_cart", card),
+    ]
+    calls = [tool_use(f"t{n}", name, given) for n, (name, given) in enumerate(tools)]
+    turn = await env.ask(FakeStreamingAI([FakeResponse(calls, "tool_use"), FakeResponse([say("Da.")])]),
+                         await env.thread())
+    await env.readonly.dispose()
+    assert turn.status == "done"
+    results = [block for message in await env.messages(turn.thread_id) for block in message.content
+               if block["type"] == "tool_result"]
+    assert [block for block in results if block.get("is_error")] == []
+
+    assert (await rules_page.post("/api/assistant/proposals/2/apply")).json()["status"] == "running"
+    await asyncio.gather(*running_fills.values())
+
+    assert watched.added_products == [("s1", 2)]
+    assert [name for name, _ in watched.held] == [
+        "search", "get_cart", "get_deliveries", "get_delivery", "get_delivery", "search",   # the answer
+        "get_cart", "add_product", "get_cart",                                              # the card
+    ]
     assert [entry for entry in watched.held if entry[1]] == []
 
 

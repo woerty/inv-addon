@@ -132,8 +132,9 @@ def logged_quantities(entry: InventoryLog) -> tuple[int | None, int | None]:
     return entry.quantity_before, entry.quantity_after
 
 
-def logged_since(db: AsyncSession, cutoff: datetime) -> tuple[ColumnElement, ColumnElement[bool]]:
-    """(when an entry was logged, whether that is after the aware `cutoff`), for a query.
+def logged_at(db: AsyncSession) -> ColumnElement[datetime]:
+    """The moment of an inventory_log entry, for a query: with its zone on
+    Postgres, naive UTC on SQLite. `utc_text` writes both the same way.
 
     inventory_log.timestamp is a naive DateTime filled by the database's
     now(), so which zone it is in depends on the database:
@@ -149,11 +150,25 @@ def logged_since(db: AsyncSession, cutoff: datetime) -> tuple[ColumnElement, Col
     - SQLite (dev, tests) fills it with CURRENT_TIMESTAMP, which is UTC.
     """
     if db.bind.dialect.name == "postgresql":
-        logged_at = func.timezone(
+        return func.timezone(
             func.current_setting("TimeZone"), InventoryLog.timestamp, type_=DateTime(timezone=True)
         )
-        return logged_at, logged_at >= cutoff
-    return InventoryLog.timestamp, InventoryLog.timestamp >= cutoff.astimezone(UTC).replace(tzinfo=None)
+    return InventoryLog.timestamp
+
+
+def logged_since(db: AsyncSession, cutoff: datetime) -> tuple[ColumnElement[datetime], ColumnElement[bool]]:
+    """(`logged_at`, whether that is after the aware `cutoff`), for a query."""
+    at = logged_at(db)
+    if db.bind.dialect.name != "postgresql":
+        cutoff = cutoff.astimezone(UTC).replace(tzinfo=None)
+    return at, at >= cutoff
+
+
+def utc_text(at: datetime) -> str:
+    """A moment from `logged_at` as ISO 8601 in UTC, with the offset."""
+    if at.tzinfo is None:
+        at = at.replace(tzinfo=UTC)
+    return at.astimezone(UTC).isoformat(timespec="seconds")
 
 
 async def apply_decrement(
@@ -163,6 +178,7 @@ async def apply_decrement(
     *,
     action: str,
     log_details: str,
+    keep: bool = False,
 ) -> bool:
     """Apply a quantity decrement plus tracking-aware rules, to an `item` read
     with item_for_update.
@@ -170,7 +186,8 @@ async def apply_decrement(
     - Sets item.quantity = new_quantity.
     - If new_quantity == 0 and the product has a TrackedProduct rule (on
       this barcode or on another EAN of the same Picnic product), the row
-      is kept (zombie); otherwise it is deleted.
+      is kept (zombie); otherwise it is deleted. keep=True keeps it always:
+      a person who sets an amount to 0 has not asked to delete the article.
     - Writes an InventoryLog entry with the given action and details.
 
     Returns True if the inventory row was deleted, False if it was kept.
@@ -182,6 +199,7 @@ async def apply_decrement(
 
     if (
         new_quantity <= 0
+        and not keep
         and not is_custom_barcode(item.barcode)
         and await rule_for_barcode(db, item.barcode) is None
     ):

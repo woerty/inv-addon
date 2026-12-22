@@ -8,7 +8,7 @@ exactly these names. Nothing here orders.
 
 from __future__ import annotations
 
-from collections import Counter, defaultdict
+from collections import Counter
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -19,7 +19,6 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.inventory import InventoryItem
-from app.models.log import InventoryLog
 from app.models.picnic import PicnicDeliveryImport
 from app.schemas.picnic import (
     CartItemResponse,
@@ -33,8 +32,6 @@ from app.services.ass3_vorrat import RowId, places_payload
 from app.services.inventory_ops import (
     LocationNotFound,
     items_for_update,
-    logged_quantities,
-    logged_since,
     place_to_use,
 )
 from app.services.link_base import Args, CommandError, Ident
@@ -42,7 +39,6 @@ from app.services.picnic.cart import cart_from_raw, selected_slot_window
 from app.services.picnic.catalog import picnic_image_url
 from app.services.picnic.checkout import slots_from_raw
 from app.services.picnic.client import PicnicClientProtocol
-from app.services.picnic.ean_links import product_of
 from app.services.picnic.import_flow import (
     AlreadyImported,
     book_line,
@@ -52,10 +48,11 @@ from app.services.picnic.import_flow import (
     pairing_of,
     _parse_delivery_time,
     remember_pairings,
+    scanned_since,
     suggestions_for_item,
+    sure_item,
 )
 from app.services.picnic.orders import _parse_iso
-from app.services.picnic.matching import compute_match_suggestions
 from app.services.picnic.searches import SEARCH_KEEP, SEARCH_MAX_AGE_S  # noqa: F401 - shared with the page
 from app.services.tracked_products import make_synthetic_barcode
 
@@ -75,13 +72,9 @@ MAX_SLOTS = 200
 #: How long what is in a delivery that has come is kept, and of how many of them.
 DETAIL_MAX_AGE_S = 600.0
 DETAILS_KEEP = 5
-#: From this likeness of the names on, a line is taken for the item in the inventory.
-MATCH_FROM = 92.0
 MAX_SUGGESTIONS = 3
 #: As many packs of one product as import_commit books.
 MAX_PACKS = 50
-#: What the history calls packs that somebody put away one by one.
-SCANNED_IN = ("scan-in", "add")
 
 #: How many of a product were in the cart: more than may be set, if Picnic's own app put them there.
 InCart = Annotated[int, Field(ge=0, le=999)]
@@ -313,8 +306,7 @@ async def orders_payload_full(db: AsyncSession, parsed: RecentOrdersResponse) ->
                 "eta_start": _iso(o.eta_start),
                 "eta_end": _iso(o.eta_end),
                 "delivered_at": _iso(o.delivered_at),
-                # Nobody knows: not none.
-                "items_count": o.total_items if o.details_read else None,
+                "items_count": o.total_items,  # None: nobody knows
                 "total_cents": o.total_price_cents,
                 "imported": o.delivery_id in imported,
                 "items": [
@@ -365,28 +357,14 @@ async def import_lines(db: AsyncSession, detail: dict[str, Any]) -> list[dict[st
     item to make is for a person to say."""
     candidates = await load_match_candidates(db)
     quantities = dict((await db.execute(select(InventoryItem.barcode, InventoryItem.quantity))).all())
-    scanned = await _scanned_since(db, _parse_delivery_time(detail))
+    scanned = await scanned_since(db, _parse_delivery_time(detail))
     lines = []
     for line in merged_lines(detail):
         picnic_id = line["picnic_id"]
         found = await suggestions_for_item(
             db, picnic_id, line["name"], line["unit_quantity"], candidates
         )
-        # The score ignores percentages and counts "Butter" as in "Kerrygold Butter":
-        # an item whose barcode is known to be another product is never it.
-        best = None
-        for s in found:
-            if s.score >= MATCH_FROM and await product_of(db, s.inventory_barcode) in (None, picnic_id):
-                best = s
-                break
-        # Packs scanned under a barcode nobody has linked yet may stand on any item named alike.
-        alike = {best.inventory_barcode} if best else set()
-        alike |= {
-            m.inventory_barcode
-            for m in compute_match_suggestions(line["name"], line["unit_quantity"], candidates)
-            if m.score >= MATCH_FROM
-        }
-        scanned_in = scanned.of_product(picnic_id) + sum(scanned.of_unknown(b) for b in alike)
+        best, scanned_in = await sure_item(db, line, found, candidates, scanned)
         left = line["quantity"] - scanned_in
         match = best is not None and left > 0
         lines.append({
@@ -412,44 +390,6 @@ async def import_lines(db: AsyncSession, detail: dict[str, Any]) -> list[dict[st
             },
         })
     return lines
-
-
-class _Scanned:
-    """Packs scanned in since the delivery came. Each counts for one line only."""
-
-    def __init__(self) -> None:
-        self._products: dict[str, int] = defaultdict(int)
-        self._unknown: dict[str, int] = defaultdict(int)
-
-    def add(self, barcode: str, picnic_id: str | None, packs: int) -> None:
-        if picnic_id is not None:
-            self._products[picnic_id] += packs
-        else:
-            self._unknown[barcode] += packs
-
-    def of_product(self, picnic_id: str) -> int:
-        return self._products.pop(picnic_id, 0)
-
-    def of_unknown(self, barcode: str) -> int:
-        """Of a barcode no product is known for yet: scanned for the first time."""
-        return self._unknown.pop(barcode, 0)
-
-
-async def _scanned_since(db: AsyncSession, came_at: datetime | None) -> _Scanned:
-    scanned = _Scanned()
-    if came_at is None:
-        return scanned
-    _, since = logged_since(db, came_at if came_at.tzinfo else came_at.replace(tzinfo=UTC))
-    entries = await db.scalars(select(InventoryLog).where(since, InventoryLog.action.in_(SCANNED_IN)))
-    packs: dict[str, int] = defaultdict(int)
-    for entry in entries:
-        before, after = logged_quantities(entry)
-        if after is not None:
-            # An entry that says only what there is now is one scan, see logged_quantities.
-            packs[entry.barcode] += max(after - before, 0) if before is not None else 1
-    for barcode, count in packs.items():
-        scanned.add(barcode, await product_of(db, barcode), count)
-    return scanned
 
 
 async def book_delivery(

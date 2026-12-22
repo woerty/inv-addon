@@ -108,7 +108,7 @@ class Shop(FakePicnicClient):
 
 @pytest.fixture(autouse=True)
 def noon(monkeypatch):
-    monkeypatch.setattr(proposals, "_now", lambda: NOW)
+    monkeypatch.setattr(proposals, "utc_now", lambda: NOW)
 
 
 @pytest.fixture(autouse=True)
@@ -287,8 +287,10 @@ async def test_proposing_changes_nothing_but_the_proposal_table(ctx, shop):
         await propose_restock_rule(ctx, _rule_args(picnic_id="s200")),
     ]
 
+    of_cart = {"line_count": 1, "total_cents": 218, "unavailable": []}
     assert answers == [
-        {"proposal_id": n, "status": "wartet", "hinweis": HINT, "rejected": []} for n in (1, 2, 3, 4)
+        {"proposal_id": n, "status": "wartet", "hinweis": HINT, "rejected": [], **more}
+        for n, more in ((1, of_cart), (2, {}), (3, {}), (4, {}))
     ]
     assert await _household() == before
     assert shop.added_products == []
@@ -428,15 +430,20 @@ async def test_cart_proposal_takes_names_and_prices_from_the_catalog(ctx, shop):
 
 
 async def test_a_product_picnic_cannot_deliver_has_no_price_on_the_card(ctx):
-    await _add(_product("s100", "Vollmilch", 109), _product("s200", "Hafermilch", UNAVAILABLE_PRICE_CENTS))
+    await _add(_product("s100", "Vollmilch", 109), _product("s200", "Hafermilch", UNAVAILABLE_PRICE_CENTS),
+               _product("s300", "Bananen", None))
 
-    await propose_cart(ctx, _cart_args(("s100", 1), ("s200", 3)))
+    answer = await propose_cart(ctx, _cart_args(("s100", 2), ("s200", 3), ("s300", 1), ("s999", 1)))
 
     payload = (await _stored()).payload
     assert [(line["available"], line["price_cents"]) for line in payload["lines"]] == [
-        (True, 109), (False, None),
+        (True, 109), (False, None), (True, None),
     ]
-    assert payload["total_cents"] == 109
+    assert payload["total_cents"] == 218
+    # Claude does not see the card: what it says of it stands in the answer.
+    assert (answer["line_count"], answer["total_cents"]) == (3, 218)
+    assert answer["unavailable"] == [{"picnic_id": "s200", "name": "Hafermilch"}]
+    assert [row["key"] for row in answer["rejected"]] == ["s999"]
 
 
 async def test_cart_proposal_rejects_unknown_ids_bad_counts_and_extra_lines(ctx):
@@ -700,7 +707,7 @@ async def test_plan_lines_whose_dish_person_or_day_is_gone_fail_alone(ctx, monke
     ))
     await _delete(Dish, 1)
     await _delete(Person, 2)
-    monkeypatch.setattr(proposals, "_now", lambda: NOW + timedelta(hours=20))
+    monkeypatch.setattr(proposals, "utc_now", lambda: NOW + timedelta(hours=20))
 
     done = await _tap()
 
@@ -733,6 +740,24 @@ async def test_a_half_made_entry_is_taken_back_without_the_others(ctx, monkeypat
 
     assert [(e.position, e.title) for e in await _plan()] == [(0, "eins"), (1, "drei")]
     assert done.status == "partial"
+
+
+async def test_cards_go_by_the_link_not_by_the_catalog(ctx):
+    """The catalog still has the butter's barcode at the milk (ean_links.stored_picnic_id)."""
+    await _add(
+        PicnicProduct(picnic_id="s100", name="Vollmilch", ean="401"), _product("s200", "Butter"),
+        _item("401", "Butter", 3),
+        PicnicEanLink(ean="401", picnic_id="s200", source="paired"), _rule("409", "s100", "Milch", 7, 9),
+    )
+    await propose_stock_change(ctx, _stock_args(("401", 0)))
+    assert (await _stored(1)).payload["changes"][0]["restock_note"] is None
+
+    await propose_restock_rule(ctx, _rule_args(2, 4, barcode="401"))
+    rule = (await _stored(2)).payload
+    assert (rule["picnic_id"], rule["name"], rule["before"]) == ("s200", "Butter", None)
+    assert rule["restock_note"] is None         # its three packs count
+    assert "anderes Picnic-Produkt" in await _error(
+        propose_restock_rule(ctx, _rule_args(2, 4, barcode="401", picnic_id="s100")))
 
 
 # ── The stock card ───────────────────────────────────────────────────
@@ -1234,7 +1259,7 @@ async def test_a_cart_card_is_handed_to_the_cart_job(ctx, shop):
 
 async def test_expired_proposal_is_gone(ctx, monkeypatch):
     await propose_plan_entries(ctx, _plan_args({}))
-    monkeypatch.setattr(proposals, "_now", lambda: NOW + PROPOSAL_TTL)
+    monkeypatch.setattr(proposals, "utc_now", lambda: NOW + PROPOSAL_TTL)
 
     for _ in range(2):  # the second tap finds it marked
         with pytest.raises(ProposalGone, match="^Abgelaufen — frag einfach noch einmal.$"):
@@ -1247,7 +1272,7 @@ async def test_expired_proposal_is_gone(ctx, monkeypatch):
 async def test_dismissing_a_card_nobody_has_marked_expired_just_dismisses_it(ctx, monkeypatch):
     await propose_plan_entries(ctx, _plan_args({}, {"title": "Reste"}))
     await propose_plan_entries(ctx, _plan_args({"slot": "mittag"}))
-    monkeypatch.setattr(proposals, "_now", lambda: NOW + PROPOSAL_TTL)
+    monkeypatch.setattr(proposals, "utc_now", lambda: NOW + PROPOSAL_TTL)
     with pytest.raises(ProposalGone):
         await _tap(2)
 

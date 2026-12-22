@@ -52,6 +52,7 @@ from app.services.assistant.picnic_reads import (
 )
 from app.services.assistant.query import DatabaseUnavailable, json_len, run_select
 from app.services.dashboard import CONSUME_ACTIONS
+from app.services.inventory_ops import logged_quantities
 from app.services.meal_plan import compute_needs, picnic_id_by_barcode
 from app.services.picnic.client import PicnicNotConfigured
 from app.services.picnic.ean_links import rule_for_barcode
@@ -207,7 +208,6 @@ async def _cart_and_incoming(ctx: ToolContext) -> tuple[dict[str, int], dict[str
 
 
 def _need(item: NeedItem, *, picnic_read: bool) -> dict:
-    available = is_available(item.price_cents)
     return {
         "picnic_id": item.picnic_id,
         "name": item.name,
@@ -217,11 +217,20 @@ def _need(item: NeedItem, *, picnic_read: bool) -> dict:
         "in_cart": item.in_cart if picnic_read else None,
         "incoming": item.incoming if picnic_read else None,
         "missing": item.missing,
-        "price_cents": item.price_cents if available else None,
-        "available": available,
+        **_offer(item.price_cents),
         "for": _titles(item.uses),
         "unsure": item.unsure,
     }
+
+
+def _offer(price_cents: int | None) -> dict:
+    """What the catalog says of a product: its last price, and whether Picnic can deliver it."""
+    available = is_available(price_cents)
+    return {"price_cents": price_cents if available else None, "available": available}
+
+
+#: Of a product the catalog does not have.
+_NOT_KNOWN = {"price_cents": None, "available": None}
 
 
 def _titles(uses: Iterable[NeedUse]) -> list[str]:
@@ -276,19 +285,21 @@ class _Product:
 
 
 def _packs_bought(entry: InventoryLog) -> int:
-    if entry.quantity_before is None or entry.quantity_after is None:
+    before, after = logged_quantities(entry)
+    if before is None or after is None:
         return 1
-    return max(1, entry.quantity_after - entry.quantity_before)
+    return max(1, after - before)
 
 
 def _packs_consumed(entry: InventoryLog) -> int:
     """The minus button logs the last piece as "delete". Deleting several pieces, or an
     unknown number, is tidying up."""
+    before, after = logged_quantities(entry)
     if entry.action == "delete":
-        return 1 if entry.quantity_before == 1 else 0
-    if entry.quantity_before is None or entry.quantity_after is None:
+        return 1 if before == 1 else 0
+    if before is None or after is None:
         return 1
-    return max(0, entry.quantity_before - entry.quantity_after)
+    return max(0, before - after)
 
 
 async def get_consumption(ctx: ToolContext, args: ConsumptionArgs) -> dict:
@@ -313,8 +324,10 @@ async def get_consumption(ctx: ToolContext, args: ConsumptionArgs) -> dict:
     products.sort(key=lambda p: (-p.moved, p.names[0]))
 
     today = _in_berlin(ctx.now).date()
-    listed = [await _consumption_of(ctx.db, product, args.days, today)
-              for product in products[:MAX_CONSUMPTION_PRODUCTS]]
+    shown = products[:MAX_CONSUMPTION_PRODUCTS]
+    catalog = await _catalog(ctx.db, (product.picnic_id for product in shown))
+    listed = [await _consumption_of(ctx.db, product, catalog.get(product.picnic_id), args.days, today)
+              for product in shown]
     while True:
         found = {"days": args.days, "products": listed,
                  "note": _consumption_note(listed, len(products) - len(listed))}
@@ -360,9 +373,19 @@ async def _products(db: AsyncSession, since: datetime) -> list[_Product]:
     return list(products.values())
 
 
-async def _consumption_of(db: AsyncSession, product: _Product, days: int, today: date) -> dict:
+async def _catalog(db: AsyncSession, picnic_ids: Iterable[str | None]) -> dict[str, Row]:
+    """The size of a pack and the last price of these products, by picnic_id."""
+    products = await db.execute(
+        select(PicnicProduct.picnic_id, PicnicProduct.unit_quantity, PicnicProduct.last_price_cents)
+        .where(PicnicProduct.picnic_id.in_({picnic_id for picnic_id in picnic_ids if picnic_id}))
+    )
+    return {product.picnic_id: product for product in products}
+
+
+async def _consumption_of(db: AsyncSession, product: _Product, offered: Row | None, days: int,
+                          today: date) -> dict:
     """One product of get_consumption. Its name and place are those of the article with the
-    most stock, whose barcode is the first."""
+    most stock, whose barcode is the first; `offered` is its row of the catalog."""
     best = product.articles[0] if product.articles else None
     barcodes = [article.barcode for article in product.articles]
     barcodes += sorted(product.barcodes - set(barcodes))
@@ -384,6 +407,7 @@ async def _consumption_of(db: AsyncSession, product: _Product, days: int, today:
         "barcodes": barcodes,
         "name": product.names[0],
         "picnic_id": product.picnic_id,
+        **(_offer(offered.last_price_cents) if offered else _NOT_KNOWN),
         "consumed": product.consumed,
         "bought": product.bought,
         "purchase_dates": [day.isoformat() for day in purchases[-MAX_PURCHASE_DATES:]],
@@ -504,20 +528,18 @@ async def _food_in_stock(db: AsyncSession, articles: Iterable[Row], owners: dict
             for food in food_names
         )
     ]
-    picnic_ids = {owners[article.barcode] for article in pets + similar if article.barcode in owners}
-    products = await db.execute(
-        select(PicnicProduct.picnic_id, PicnicProduct.unit_quantity)
-        .where(PicnicProduct.picnic_id.in_(picnic_ids))
-    )
-    pack_sizes = {product.picnic_id: product.unit_quantity for product in products}
-    return [
-        {
+    catalog = await _catalog(db, (owners.get(article.barcode) for article in pets + similar))
+    found = []
+    for article in pets + similar:
+        picnic_id = owners.get(article.barcode)
+        offered = catalog.get(picnic_id)
+        found.append({
             "barcode": article.barcode,
-            "picnic_id": (picnic_id := owners.get(article.barcode)),
+            "picnic_id": picnic_id,
             "name": article.name,
             "quantity": max(0, article.quantity),
-            "unit_quantity": pack_sizes.get(picnic_id),
+            "unit_quantity": offered.unit_quantity if offered else None,
+            **(_offer(offered.last_price_cents) if offered else _NOT_KNOWN),
             "category": article.category,
-        }
-        for article in pets + similar
-    ]
+        })
+    return found

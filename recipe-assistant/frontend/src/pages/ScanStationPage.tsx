@@ -6,6 +6,9 @@ import { useZxing } from "react-zxing";
 import { useNavigate } from "react-router-dom";
 import { useScanner, useCameraSwitch } from "../hooks/useScanner";
 import { addItemByBarcode, removeItemByBarcode } from "../api/client";
+import { mayFillCart } from "../hooks/usePicnicCart";
+import { scanStationColors as colors } from "../theme";
+import { errorText } from "../utils/format";
 
 type Mode = "add" | "remove";
 
@@ -24,11 +27,11 @@ const ScanStationPage = () => {
       const result =
         mode === "add"
           ? await addItemByBarcode(barcode)
-          : await removeItemByBarcode(barcode);
+          : await mayFillCart(removeItemByBarcode(barcode));
       setFeedback({ message: result.message, type: "success" });
     } catch (e) {
       setFeedback({
-        message: e instanceof Error ? e.message : "Fehler",
+        message: errorText(e),
         type: "error",
       });
     }
@@ -47,7 +50,7 @@ const ScanStationPage = () => {
         height: "100vh",
         display: "flex",
         flexDirection: "column",
-        bgcolor: "#121212",
+        bgcolor: colors.background,
         color: "white",
       }}
     >
@@ -59,7 +62,7 @@ const ScanStationPage = () => {
           justifyContent: "space-between",
           px: 2,
           py: 1,
-          bgcolor: "#1e1e1e",
+          bgcolor: colors.header,
         }}
       >
         <Button
@@ -84,9 +87,9 @@ const ScanStationPage = () => {
           textAlign: "center",
           bgcolor: feedback
             ? feedback.type === "success"
-              ? "#1b5e20"
-              : "#b71c1c"
-            : "#333",
+              ? colors.add.dark
+              : colors.remove.dark
+            : colors.idle,
           color: "white",
           borderRadius: 2,
         }}
@@ -113,9 +116,9 @@ const ScanStationPage = () => {
             position: "absolute",
             top: 16,
             right: 16,
-            bgcolor: "rgba(255,255,255,0.2)",
+            bgcolor: colors.cameraButton,
             color: "white",
-            "&:hover": { bgcolor: "rgba(255,255,255,0.4)" },
+            "&:hover": { bgcolor: colors.cameraButtonHover },
           }}
         >
           <CameraswitchIcon fontSize="large" />
@@ -132,10 +135,10 @@ const ScanStationPage = () => {
             py: 2,
             fontSize: "1.3rem",
             fontWeight: "bold",
-            bgcolor: mode === "add" ? "#2e7d32" : "transparent",
-            borderColor: "#2e7d32",
-            color: mode === "add" ? "white" : "#2e7d32",
-            "&:hover": { bgcolor: mode === "add" ? "#1b5e20" : "rgba(46,125,50,0.1)" },
+            bgcolor: mode === "add" ? colors.add.main : "transparent",
+            borderColor: colors.add.main,
+            color: mode === "add" ? "white" : colors.add.main,
+            "&:hover": { bgcolor: mode === "add" ? colors.add.dark : colors.add.faint },
           }}
         >
           EINTRAGEN
@@ -148,10 +151,10 @@ const ScanStationPage = () => {
             py: 2,
             fontSize: "1.3rem",
             fontWeight: "bold",
-            bgcolor: mode === "remove" ? "#d32f2f" : "transparent",
-            borderColor: "#d32f2f",
-            color: mode === "remove" ? "white" : "#d32f2f",
-            "&:hover": { bgcolor: mode === "remove" ? "#b71c1c" : "rgba(211,47,47,0.1)" },
+            bgcolor: mode === "remove" ? colors.remove.main : "transparent",
+            borderColor: colors.remove.main,
+            color: mode === "remove" ? "white" : colors.remove.main,
+            "&:hover": { bgcolor: mode === "remove" ? colors.remove.dark : colors.remove.faint },
           }}
         >
           AUSTRAGEN

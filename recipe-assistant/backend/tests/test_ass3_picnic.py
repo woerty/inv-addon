@@ -991,9 +991,8 @@ async def test_an_order_without_details_is_no_empty_one(cart_link, orders, page)
     [first, *_] = (await _data(cart_link, "orders_get"))["orders"]
     assert (first["id"], first["items_count"], first["items"], first["total_cents"]) == ("next", None, [], None)
     assert first["slot_start"] == "2026-12-22T18:00:00+01:00"
-    shown = (await page.get("/api/picnic/orders/recent")).json()["orders"]       # the page as before
-    assert [o["delivery_id"] for o in shown] == ["d4", "d3"]
-    assert "details_read" not in shown[0]
+    shown = (await page.get("/api/picnic/orders/recent")).json()["orders"]
+    assert [(o["delivery_id"], o["total_items"]) for o in shown] == [("next", None), ("d4", 2), ("d3", 2)]
 
 
 # ── A delivery that has come ──

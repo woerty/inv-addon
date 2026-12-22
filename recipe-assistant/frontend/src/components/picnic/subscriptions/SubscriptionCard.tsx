@@ -1,63 +1,49 @@
-import { Box, Card, CardContent, Chip, IconButton, Stack, Typography } from "@mui/material";
-import EditIcon from "@mui/icons-material/Edit";
-import DeleteIcon from "@mui/icons-material/Delete";
+import { Box, ButtonBase, Chip, IconButton, Typography } from "@mui/material";
+import DeleteOutlineIcon from "@mui/icons-material/DeleteOutline";
 import type { TrackedProduct } from "../../../types";
-import { PICNIC_IMG_BG } from "../../../utils/picnic";
-
-const imgUrl = (imageId: string | null) =>
-  imageId
-    ? `https://storefront-prod.de.picnicinternational.com/static/images/${imageId}/small.png`
-    : undefined;
+import PicnicImage from "../../common/PicnicImage";
+import QuantityChips from "../QuantityChips";
 
 interface SubscriptionCardProps {
   item: TrackedProduct;
+  inCart: number;
   onOrder: number;
   onEdit: (item: TrackedProduct) => void;
   onDelete: (item: TrackedProduct) => void;
 }
 
-type ThresholdStatus = "ok" | "on_order" | "critical";
-
-function getStatus(item: TrackedProduct, onOrder: number): ThresholdStatus {
-  if (item.current_quantity >= item.min_quantity) return "ok";
-  if (onOrder > 0) return "on_order";
-  return "critical";
-}
-
-const statusColor: Record<ThresholdStatus, "success" | "warning" | "error"> = {
-  ok: "success", on_order: "warning", critical: "error",
-};
-
-const statusLabel: Record<ThresholdStatus, string> = {
-  ok: "Auf Lager", on_order: "In Bestellung", critical: "Nachbestellen",
-};
-
-export default function SubscriptionCard({ item, onOrder, onEdit, onDelete }: SubscriptionCardProps) {
-  const status = getStatus(item, onOrder);
+/** A restock rule: a tap changes it. */
+export default function SubscriptionCard({ item, inCart, onOrder, onEdit, onDelete }: SubscriptionCardProps) {
+  const name = item.picnic_name || item.name;
   return (
-    <Card variant="outlined" sx={{ mb: 1 }}>
-      <CardContent>
-        <Stack direction="row" alignItems="center" spacing={1.5}>
-          {item.picnic_image_id && (
-            <Box component="img" src={imgUrl(item.picnic_image_id)} alt={item.name}
-              sx={{ width: 48, height: 48, objectFit: "contain", bgcolor: PICNIC_IMG_BG, borderRadius: 1, p: 0.5 }} />
-          )}
-          <Box flex={1} minWidth={0}>
-            <Typography variant="body1" fontWeight={500} noWrap>
-              {item.picnic_name || item.name}
-            </Typography>
-            <Stack direction="row" spacing={1} alignItems="center" sx={{ mt: 0.5 }}>
-              <Typography variant="caption" color="text.secondary">
-                Bestand: {item.current_quantity} · Min: {item.min_quantity} · Ziel: {item.target_quantity}
-              </Typography>
-              {onOrder > 0 && <Chip label={`${onOrder} in Bestellung`} size="small" color="warning" />}
-            </Stack>
+    <Box sx={{ display: "flex", alignItems: "center", gap: 0.5, borderBottom: 1, borderColor: "divider" }}>
+      <ButtonBase
+        onClick={() => onEdit(item)}
+        aria-label={`${name}: Regel ändern`}
+        sx={{ flex: 1, minWidth: 0, minHeight: 72, py: 1, gap: 1.5, justifyContent: "flex-start", textAlign: "left", borderRadius: 1 }}
+      >
+        <PicnicImage imageId={item.picnic_image_id} size={48} />
+        <Box sx={{ flex: 1, minWidth: 0 }}>
+          <Typography variant="body2" sx={{ fontWeight: 600, overflowWrap: "anywhere" }}>
+            {name}
+          </Typography>
+          <Typography variant="body2" color="text.secondary">
+            {item.current_quantity} da · mindestens {item.min_quantity}, auffüllen auf {item.target_quantity}
+          </Typography>
+          <Box sx={{ display: "flex", flexWrap: "wrap", gap: 0.5, mt: 0.5, "&:empty": { display: "none" } }}>
+            {item.below_threshold && <Chip label="Unter der Mindestmenge" size="small" color="warning" />}
+            <QuantityChips inCart={inCart} onOrder={onOrder} />
           </Box>
-          <Chip label={statusLabel[status]} size="small" color={statusColor[status]} />
-          <IconButton size="small" onClick={() => onEdit(item)}><EditIcon fontSize="small" /></IconButton>
-          <IconButton size="small" onClick={() => onDelete(item)} color="error"><DeleteIcon fontSize="small" /></IconButton>
-        </Stack>
-      </CardContent>
-    </Card>
+        </Box>
+      </ButtonBase>
+      <IconButton
+        onClick={() => onDelete(item)}
+        aria-label={`${name}: Regel löschen`}
+        title="Regel löschen"
+        sx={{ width: 44, height: 44, color: "text.secondary" }}
+      >
+        <DeleteOutlineIcon fontSize="small" />
+      </IconButton>
+    </Box>
   );
 }

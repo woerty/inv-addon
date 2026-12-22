@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useState } from "react";
 import type { DashboardSummary, DashboardProductDetail } from "../types";
 import { getDashboardSummary, getDashboardProductDetail, togglePin as apiTogglePin } from "../api/client";
+import { errorText } from "../utils/format";
 
 export function useDashboard(days: number = 30) {
   const [data, setData] = useState<DashboardSummary | null>(null);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
   const fetch = useCallback(async () => {
@@ -14,7 +15,7 @@ export function useDashboard(days: number = 30) {
       const result = await getDashboardSummary(days);
       setData(result);
     } catch (e) {
-      setError(e instanceof Error ? e.message : "Fehler beim Laden");
+      setError(errorText(e, "Fehler beim Laden"));
     } finally {
       setLoading(false);
     }
@@ -40,14 +41,17 @@ export function useDashboard(days: number = 30) {
 export function useProductDetail() {
   const [data, setData] = useState<DashboardProductDetail | null>(null);
   const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
   const fetch = useCallback(async (barcode: string, days: number = 30) => {
     setLoading(true);
+    setError(null);
     try {
       const result = await getDashboardProductDetail(barcode, days);
       setData(result);
-    } catch {
+    } catch (e) {
       setData(null);
+      setError(errorText(e, "Fehler beim Laden"));
     } finally {
       setLoading(false);
     }
@@ -55,5 +59,5 @@ export function useProductDetail() {
 
   const close = () => setData(null);
 
-  return { data, loading, fetch, close };
+  return { data, loading, error, fetch, close };
 }

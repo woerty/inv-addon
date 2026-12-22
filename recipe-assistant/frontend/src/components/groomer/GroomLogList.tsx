@@ -5,11 +5,12 @@ import CategoryIcon from "@mui/icons-material/Category";
 import CompareArrowsIcon from "@mui/icons-material/CompareArrows";
 import DriveFileRenameOutlineIcon from "@mui/icons-material/DriveFileRenameOutline";
 import LinkIcon from "@mui/icons-material/Link";
-import RefreshIcon from "@mui/icons-material/Refresh";
 import RestaurantMenuIcon from "@mui/icons-material/RestaurantMenu";
-import WarningAmberIcon from "@mui/icons-material/WarningAmber";
 import type { GroomLogAction, GroomLogEntry } from "../../types";
-import { timeAgo } from "../../utils/format";
+import { formatDate, formatTime, relativeTime } from "../../utils/format";
+import EmptyState from "../common/EmptyState";
+import ErrorState from "../common/ErrorState";
+import LoadingState from "../common/LoadingState";
 
 /** One icon per kind of change; an unknown kind gets the groomer's own. */
 const KIND_ICONS: Record<string, ReactElement> = {
@@ -106,9 +107,9 @@ const LogRow = ({
           <Typography
             variant="caption"
             color="text.secondary"
-            title={new Date(entry.created_at).toLocaleString("de-DE")}
+            title={`${formatDate(entry.created_at)}, ${formatTime(entry.created_at)}`}
           >
-            {timeAgo(entry.created_at)}
+            {relativeTime(entry.created_at)}
           </Typography>
           {statusChip(entry)}
           {actions.length > 0 && (
@@ -159,40 +160,20 @@ const GroomLogList = ({
   loadingMore: boolean;
   onLoadMore: () => void;
 }) => {
-  if (loading) {
-    return (
-      <Box sx={{ display: "flex", justifyContent: "center", py: 4 }}>
-        <CircularProgress size={28} />
-      </Box>
-    );
-  }
+  if (loading) return <LoadingState />;
   const failed = error ? (
-    <Box sx={{ display: "flex", gap: 1.25, alignItems: "flex-start", flexWrap: "wrap", py: 1.5 }}>
-      <WarningAmberIcon color="warning" sx={{ mt: 0.25 }} />
-      <Box sx={{ flex: "1 1 200px", minWidth: 0 }}>
-        <Typography variant="body2" sx={{ fontWeight: 600 }}>
-          {entries.length > 0
+    <Box sx={{ my: 1.5 }}>
+      <ErrorState
+        message={`${
+          entries.length > 0
             ? "Die Liste ließ sich nicht neu laden, hier steht der letzte Stand."
-            : "Die Liste ließ sich nicht laden."}
-        </Typography>
-        <Typography variant="caption" color="text.secondary" component="div" sx={{ overflowWrap: "anywhere" }}>
-          {error}
-        </Typography>
-      </Box>
-      <Button size="small" variant="outlined" onClick={onRetry} startIcon={<RefreshIcon />}>
-        Erneut versuchen
-      </Button>
+            : "Die Liste ließ sich nicht laden."
+        } ${error}`}
+        onRetry={onRetry}
+      />
     </Box>
   ) : null;
-  if (entries.length === 0) {
-    return (
-      failed ?? (
-        <Typography color="text.secondary" sx={{ py: 3, textAlign: "center" }}>
-          {emptyText}
-        </Typography>
-      )
-    );
-  }
+  if (entries.length === 0) return failed ?? <EmptyState title={emptyText} />;
   return (
     <Box>
       {failed}

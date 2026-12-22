@@ -1,6 +1,5 @@
 import { useEffect, useState } from "react";
 import {
-  Alert,
   Box,
   Button,
   Chip,
@@ -14,9 +13,10 @@ import {
 } from "@mui/material";
 import SearchIcon from "@mui/icons-material/Search";
 import { getLinkSuggestions, searchPicnic } from "../../api/client";
-import { PICNIC_IMG_BG } from "../../utils/picnic";
-import { formatPrice } from "../../utils/format";
-import { errorText, parseDecimal } from "./plannerUtils";
+import { useCloseOnBack } from "../../hooks/useCloseOnBack";
+import { errorText, formatUnitPrice, parseDecimal } from "../../utils/format";
+import ErrorState from "../common/ErrorState";
+import PicnicImage from "../common/PicnicImage";
 
 export interface LinkChoice {
   picnic_id: string;
@@ -28,15 +28,12 @@ interface Option {
   picnic_id: string;
   name: string;
   unit_quantity: string | null;
-  image_url: string | null;
+  /** A suggestion brings the picture's address, a search result its id. */
+  image_url?: string | null;
+  image_id?: string | null;
   price_cents: number | null;
   used_before?: boolean;
 }
-
-const picnicImage = (imageId: string | null) =>
-  imageId
-    ? `https://storefront-prod.de.picnicinternational.com/static/images/${imageId}/small.png`
-    : null;
 
 const OptionRow = ({ option, onPick }: { option: Option; onPick: () => void }) => (
   <Box
@@ -49,30 +46,17 @@ const OptionRow = ({ option, onPick }: { option: Option; onPick: () => void }) =
       mb: 0.5,
       borderRadius: 2,
       cursor: "pointer",
-      bgcolor: "#2a2a2a",
-      "&:hover": { bgcolor: "#333" },
+      bgcolor: "background.tile",
+      "&:hover": { bgcolor: "background.tileHover" },
     }}
   >
-    <Box
-      sx={{
-        width: 44,
-        height: 44,
-        borderRadius: 1,
-        bgcolor: PICNIC_IMG_BG,
-        flexShrink: 0,
-        overflow: "hidden",
-      }}
-    >
-      {option.image_url && (
-        <img src={option.image_url} alt="" width={44} height={44} style={{ objectFit: "contain" }} />
-      )}
-    </Box>
+    <PicnicImage url={option.image_url} imageId={option.image_id} size={44} />
     <Box sx={{ flex: 1, minWidth: 0 }}>
       <Typography variant="body2" sx={{ fontWeight: 600 }}>
         {option.name}
       </Typography>
       <Typography variant="caption" color="text.secondary">
-        {[option.unit_quantity, formatPrice(option.price_cents)].filter(Boolean).join(" · ")}
+        {[option.unit_quantity, formatUnitPrice(option.price_cents)].filter(Boolean).join(" · ")}
       </Typography>
     </Box>
     {option.used_before && <Chip size="small" label="schon verwendet" color="primary" />}
@@ -132,7 +116,7 @@ const LinkDialog = ({
           picnic_id: r.picnic_id,
           name: r.name,
           unit_quantity: r.unit_quantity,
-          image_url: picnicImage(r.image_id),
+          image_id: r.image_id,
           price_cents: r.price_cents,
         }))
       );
@@ -144,10 +128,12 @@ const LinkDialog = ({
   };
 
   const packsValue = parseDecimal(packs);
-  const packsValid = Number.isFinite(packsValue) && packsValue > 0 && packsValue <= 50;
+  const packsValid = packsValue !== null && packsValue > 0 && packsValue <= 50;
   const pick = (option: Option) => {
     if (packsValid) onPick({ picnic_id: option.picnic_id, picnic_name: option.name, packs: packsValue });
   };
+
+  useCloseOnBack(ingredient !== null, onClose);
 
   return (
     <Dialog open={ingredient !== null} onClose={onClose} fullWidth maxWidth="sm">
@@ -200,7 +186,7 @@ const LinkDialog = ({
             Suchen
           </Button>
         </Box>
-        {error && <Alert severity="warning">{error}</Alert>}
+        {error && <ErrorState message={error} />}
         {results?.map((option) => (
           <OptionRow key={option.picnic_id} option={option} onPick={() => pick(option)} />
         ))}

@@ -695,6 +695,22 @@ async def test_a_shutdown_ends_the_card_and_frees_the_cart(picnic, shop):
         sent.cancel()
 
 
+async def test_every_line_changes_the_cart_for_everybody(picnic, shop):
+    """As those of the page and the apps do (tests/test_cart_fill.py): a top-up that has
+    read the cart between two lines reads it again. A lost answer counts as well."""
+    generations, add = [], shop.add_product
+
+    async def add_product(picnic_id, count=1):
+        generations.append(plan_ops.cart_generation())
+        await add(picnic_id, count)
+
+    shop.add_product, shop.loses = add_product, {"s2": requests.ReadTimeout()}
+    before = plan_ops.cart_generation()
+    await _fill(picnic, ("s1", 1), ("s2", 1), ("s3", 1))
+    assert generations == [before, before + 1, before + 2]
+    assert plan_ops.cart_generation() > before + 2
+
+
 async def test_a_job_cancelled_before_its_first_step_leaves_the_cart_free(picnic, shop):
     start_fill(await _card(("s1", 1)), session_factory=TestingSessionLocal, picnic=picnic)
     await stop_fills()

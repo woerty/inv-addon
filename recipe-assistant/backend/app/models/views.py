@@ -87,8 +87,9 @@ VIEWS: tuple[View, ...] = (
         FROM picnic_products
         """,
         "Picnic-Produkte, die die App schon gesehen hat (Zwischenspeicher, nicht der ganze "
-        "Katalog). picnic_id, ean (eine der EANs, oft leer), name, unit_quantity (Packungsgröße "
-        "als Text, z. B. „1 l“), last_price_cents (zuletzt gesehener Preis in Cent; 99999 = "
+        "Katalog). picnic_id, ean (eine der EANs, oft leer; nennt v_product_links für einen "
+        "Barcode ein anderes Produkt, gilt das), name, unit_quantity (Packungsgröße als "
+        "Text, z. B. „1 l“), last_price_cents (zuletzt gesehener Preis in Cent; 99999 = "
         "nicht lieferbar), last_seen (zuletzt gesehen, ungefähre Zeit).",
         date_columns=("last_seen",),
     ),

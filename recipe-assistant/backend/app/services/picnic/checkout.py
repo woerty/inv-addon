@@ -16,10 +16,12 @@ import logging
 from collections.abc import Awaitable, Callable
 
 from app.schemas.picnic import (
+    CheckoutRequest,
     DeliverySlot,
     DeliverySlotsResponse,
     OrderPlacedResult,
 )
+from app.services.picnic.cart import _parse_cart_quantities, cart_from_raw
 from app.services.picnic.client import PicnicClientProtocol, surely_refused
 
 log = logging.getLogger("picnic.checkout")
@@ -37,6 +39,31 @@ _FAILED_STATUSES = {"FAILED", "CANCELLED", "CANCELED", "ERROR", "REJECTED", "DEC
 
 class PicnicCheckoutError(Exception):
     """Checkout could not be completed (MOV not met, 3DS required, timeout, ...)."""
+
+
+class CartChangedError(PicnicCheckoutError):
+    """The cart is not the one the person confirmed; nothing was ordered."""
+
+
+def _selected_slot_id(cart: dict, slots: dict) -> str | None:
+    """The cart's delivery slot; when it names none, the one marked in the slot list."""
+    return (cart.get("selected_slot") or {}).get("slot_id") or next(
+        (s["slot_id"] for s in slots.get("delivery_slots", []) if s.get("slot_id") and s.get("selected")), None
+    )
+
+
+async def _check_expected(client: PicnicClientProtocol, cart: dict, expected: CheckoutRequest) -> None:
+    now = cart_from_raw(cart)
+    same = (
+        expected.expected_items in (None, _parse_cart_quantities(cart))
+        and expected.expected_count in (None, now.total_items)
+        and expected.expected_total_cents in (None, now.total_price_cents)
+    )
+    if same and expected.expected_slot_id is not None:
+        slot = _selected_slot_id(cart, {}) or _selected_slot_id({}, await client.get_delivery_slots())
+        same = slot == expected.expected_slot_id
+    if not same:
+        raise CartChangedError("Der Korb hat sich gerade geändert. Bitte noch einmal ansehen.")
 
 
 async def parse_delivery_slots(client: PicnicClientProtocol) -> DeliverySlotsResponse:
@@ -62,17 +89,13 @@ def slots_from_raw(raw: dict, cart: dict) -> DeliverySlotsResponse:
     ]
     slots.sort(key=lambda s: s.window_start)
 
-    selected_slot_id = (cart.get("selected_slot") or {}).get("slot_id")
-    if selected_slot_id is None:
-        selected_slot_id = next((s.slot_id for s in slots if s.selected), None)
-
     total = cart.get("total_price")
     if total is None:
         total = cart.get("checkout_total_price", 0)
 
     return DeliverySlotsResponse(
         slots=slots,
-        selected_slot_id=selected_slot_id,
+        selected_slot_id=_selected_slot_id(cart, raw),
         cart_total_price_cents=total or 0,
     )
 
@@ -88,6 +111,7 @@ def _resolve_key(result: dict) -> str | None:
 async def place_order(
     client: PicnicClientProtocol,
     *,
+    expected: CheckoutRequest | None = None,
     max_attempts: int = 20,
     interval_s: float = 1.5,
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
@@ -99,6 +123,8 @@ async def place_order(
     exist, so don't place it again.
     """
     cart = await client.get_cart()
+    if expected is not None:
+        await _check_expected(client, cart, expected)
     mts = cart.get("mts", 0)
 
     checkout = await client.checkout_start(mts)

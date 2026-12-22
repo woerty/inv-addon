@@ -24,6 +24,9 @@ class ActivityEntry(BaseModel):
     product_name: str
     details: str | None
     timestamp: str
+    #: Around the entry, where it changed the amount; null also on old entries.
+    quantity_before: int | None = None
+    quantity_after: int | None = None
 
 
 class TrendSeries(BaseModel):

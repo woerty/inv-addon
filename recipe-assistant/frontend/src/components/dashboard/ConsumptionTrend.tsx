@@ -1,13 +1,11 @@
-import { Box, Paper, Typography } from "@mui/material";
+import { Typography } from "@mui/material";
 import TrendingUpIcon from "@mui/icons-material/TrendingUp";
 import { LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer } from "recharts";
+import { chartColors } from "../../theme";
 import type { ConsumptionTrend as TrendData } from "../../types";
+import { formatDate, formatDayMonth, formatWeekday } from "../../utils/format";
+import SectionCard from "../common/SectionCard";
 import { useChartTheme } from "./useChartTheme";
-
-const COLORS = ["#5c6bc0", "#26a69a", "#ff9800", "#ef5350", "#ab47bc", "#42a5f5"];
-
-const formatDate = (ts: number) =>
-  new Date(ts).toLocaleDateString("de-DE", { day: "numeric", month: "numeric" });
 
 interface Props {
   trend: TrendData;
@@ -24,11 +22,7 @@ export default function ConsumptionTrend({ trend }: Props) {
   });
 
   return (
-    <Paper variant="outlined" sx={{ p: 2, borderRadius: 2 }}>
-      <Box sx={{ display: "flex", alignItems: "center", gap: 0.5, mb: 1 }}>
-        <TrendingUpIcon sx={{ fontSize: 18, color: "text.secondary" }} />
-        <Typography variant="subtitle2" color="text.secondary">Verbrauchstrend</Typography>
-      </Box>
+    <SectionCard title="Verbrauchstrend" icon={<TrendingUpIcon />}>
       {chartData.length === 0 ? (
         <Typography variant="body2" color="text.secondary">Keine Daten im Zeitraum</Typography>
       ) : (
@@ -40,7 +34,7 @@ export default function ConsumptionTrend({ trend }: Props) {
               type="number"
               scale="time"
               domain={["dataMin", "dataMax"]}
-              tickFormatter={formatDate}
+              tickFormatter={(ts: number) => formatDayMonth(new Date(ts))}
               tick={{ fontSize: 12, fill: ct.tickFill }}
               axisLine={{ stroke: ct.lineStroke }}
               tickLine={{ stroke: ct.lineStroke }}
@@ -53,9 +47,10 @@ export default function ConsumptionTrend({ trend }: Props) {
             />
             <Tooltip
               {...ct.tooltip}
-              labelFormatter={(ts) => new Date(ts as number).toLocaleDateString("de-DE", {
-                weekday: "short", day: "numeric", month: "long",
-              })}
+              labelFormatter={(ts) => {
+                const day = new Date(Number(ts));
+                return `${formatWeekday(day)}, ${formatDate(day)}`;
+              }}
             />
             <Legend />
             {trend.series.map((s, i) => (
@@ -63,7 +58,7 @@ export default function ConsumptionTrend({ trend }: Props) {
                 key={s.category}
                 type="monotone"
                 dataKey={s.category}
-                stroke={COLORS[i % COLORS.length]}
+                stroke={chartColors[i % chartColors.length]}
                 strokeWidth={2}
                 dot={{ r: 2 }}
               />
@@ -71,6 +66,6 @@ export default function ConsumptionTrend({ trend }: Props) {
           </LineChart>
         </ResponsiveContainer>
       )}
-    </Paper>
+    </SectionCard>
   );
 }

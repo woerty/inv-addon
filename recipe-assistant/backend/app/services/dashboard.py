@@ -8,6 +8,7 @@ from app.models.inventory import InventoryItem, StorageLocation
 from app.models.log import InventoryLog
 from app.models.tracked_product import TrackedProduct
 from app.models.picnic import PicnicProduct
+from app.services.inventory_ops import logged_at, utc_text
 from app.schemas.dashboard import (
     PinnedProduct,
     LowStockItem,
@@ -118,8 +119,11 @@ async def get_recent_activity(
             InventoryLog.action,
             InventoryLog.barcode,
             InventoryLog.details,
-            InventoryLog.timestamp,
+            InventoryLog.quantity_before,
+            InventoryLog.quantity_after,
+            logged_at(db).label("at"),
             InventoryItem.name,
+            InventoryLog.name.label("logged_name"),  # still there when the article is gone
         )
         .outerjoin(InventoryItem, InventoryLog.barcode == InventoryItem.barcode)
         .order_by(*_NEWEST_FIRST)
@@ -130,9 +134,11 @@ async def get_recent_activity(
         ActivityEntry(
             action=r.action,
             barcode=r.barcode,
-            product_name=r.name or r.barcode,
+            product_name=r.name or r.logged_name or r.barcode,
             details=r.details,
-            timestamp=r.timestamp.isoformat(),
+            timestamp=utc_text(r.at),
+            quantity_before=r.quantity_before,
+            quantity_after=r.quantity_after,
         )
         for r in rows
     ]
@@ -406,23 +412,24 @@ async def get_product_detail(
 
     # Get all logs in range
     logs_q = (
-        select(InventoryLog)
+        select(InventoryLog, logged_at(db).label("at"))
         .where(
             InventoryLog.barcode == barcode,
             InventoryLog.timestamp >= since,
         )
         .order_by(InventoryLog.timestamp, InventoryLog.id)
     )
-    logs = (await db.execute(logs_q)).scalars().all()
-    stock = [(log, after) for log in logs if (after := _stock_after(log)) is not None]
+    logged = (await db.execute(logs_q)).all()
+    logs = [log for log, _ in logged]
+    stock = [(log, at, after) for log, at in logged if (after := _stock_after(log)) is not None]
 
     # Build history: one data point per day (end-of-day quantity).
     # Multiple events on the same day collapse into the last known quantity.
     daily_qty: dict[str, tuple[str, int, str]] = {}  # date -> (iso_ts, qty, action)
-    for log, qty_after in stock:
+    for log, at, qty_after in stock:
         day = log.timestamp.strftime("%Y-%m-%d")
         # Keep latest entry per day (logs are ordered by timestamp)
-        daily_qty[day] = (log.timestamp.isoformat(), qty_after, log.action)
+        daily_qty[day] = (utc_text(at), qty_after, log.action)
 
     history = [
         ProductHistoryEntry(timestamp=ts, quantity_after=qty, action=act)
@@ -442,7 +449,7 @@ async def get_product_detail(
         start_qty_val, _ = logged_quantities(stock[0][0])
     if start_qty_val is not None:
         all_qty.append(start_qty_val)
-    all_qty.extend(after for _, after in stock)
+    all_qty.extend(after for _, _, after in stock)
 
     consumed = 0
     for i in range(1, len(all_qty)):

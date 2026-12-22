@@ -10,6 +10,11 @@ class Recipe(BaseModel):
     instructions: str
 
 
+class RecipeRequest(BaseModel):
+    #: Whose preferences count; empty: nobody's.
+    person_ids: list[int] = []
+
+
 class RecipeListResponse(BaseModel):
     recipes: list[Recipe]
 

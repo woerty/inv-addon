@@ -2,6 +2,9 @@ import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "
 import { getGroomLog, getGroomerStatus, groomLogAction, runGroomer } from "../api/client";
 import { useNotification } from "../components/NotificationProvider";
 import type { GroomLogAction, GroomLogEntry, GroomerStatus } from "../types";
+import { errorText } from "../utils/format";
+import { noAnswer, withLimit } from "./sharedData";
+import { OWN_LIMIT_MS } from "./useRead";
 
 /** Log entries per request ("Mehr laden"). */
 export const LOG_PAGE = 50;
@@ -11,13 +14,11 @@ const POLL_IDLE_MS = 60_000;
 /** Status reads after one failed (the add-on restarting, say). */
 const POLL_FAILED_MS = 10_000;
 
-const errorText = (e: unknown) => (e instanceof Error ? e.message : "Fehler");
-
 const sleep = (ms: number) => new Promise((resolve) => window.setTimeout(resolve, ms));
 
-// One status for the menu badge and the page, so what the page does shows in
-// the badge at once. `error` is set while the newest read failed; `status`
-// then still holds the last one that came through.
+// One status for the badge in the navigation and the page, so what the page
+// does shows in the badge at once. `error` is set while the newest read
+// failed; `status` then still holds the last one that came through.
 interface StatusSnapshot {
   status: GroomerStatus | null;
   error: string | null;
@@ -44,7 +45,7 @@ const subscribeStatus = (listener: () => void) => {
 export async function loadGroomerStatus(): Promise<GroomerStatus> {
   const seq = ++statusSeq;
   try {
-    const status = await getGroomerStatus();
+    const status = await withLimit(getGroomerStatus(), OWN_LIMIT_MS, noAnswer());
     if (seq === statusSeq) publish({ status, error: null });
     return status;
   } catch (e) {
@@ -54,18 +55,19 @@ export async function loadGroomerStatus(): Promise<GroomerStatus> {
 }
 
 /** Read the status; a failure only lands in the store (the page shows it). */
-const loadQuietly = (): Promise<void> => loadGroomerStatus().then(
+export const loadGroomerQuietly = (): Promise<void> => loadGroomerStatus().then(
   () => undefined,
   () => undefined
 );
 
-/** For the menu entry: entries that wait for a person; `refresh` reads again. */
-export function useGroomerBadge() {
-  const { status } = useSyncExternalStore(subscribeStatus, getSnapshot);
-  useEffect(() => {
-    void loadQuietly();
-  }, []);
-  return { open: status?.open ?? 0, refresh: loadQuietly };
+/** The status as far as known, and whether the newest read failed. Reads
+ *  nothing: useBadgeLoading (hooks/useNavBadges.ts) keeps it loaded. */
+export const useGroomerStatus = (): StatusSnapshot => useSyncExternalStore(subscribeStatus, getSnapshot);
+
+/** For the navigation: entries that wait for a person. Reads only what is
+ *  there; useBadgeLoading (hooks/useNavBadges.ts) keeps it loaded. */
+export function useGroomerBadge(): number {
+  return useSyncExternalStore(subscribeStatus, getSnapshot).status?.open ?? 0;
 }
 
 /** The groomer links products by itself: it is switched on and has a key for
@@ -74,7 +76,7 @@ export function useGroomerBadge() {
 export function useGroomerReady(active: boolean): boolean {
   const { status } = useSyncExternalStore(subscribeStatus, getSnapshot);
   useEffect(() => {
-    if (active) void loadQuietly();
+    if (active) void loadGroomerQuietly();
   }, [active]);
   return !!status && status.enabled && status.has_key;
 }
@@ -147,13 +149,13 @@ export function useGroomer() {
 
   // A failed read shows on the page (statusError), not as a notification.
   useEffect(() => {
-    void loadQuietly();
+    void loadGroomerQuietly();
   }, []);
 
   const running = status?.running ?? false;
   const pollMs = statusError ? POLL_FAILED_MS : running ? POLL_RUNNING_MS : POLL_IDLE_MS;
   useEffect(() => {
-    const timer = window.setInterval(loadQuietly, pollMs);
+    const timer = window.setInterval(loadGroomerQuietly, pollMs);
     return () => window.clearInterval(timer);
   }, [pollMs]);
 
@@ -203,7 +205,7 @@ export function useGroomer() {
           rest.delete(entry.id);
           return rest;
         });
-        loadQuietly(); // open count and what is left to do
+        loadGroomerQuietly(); // open count and what is left to do
       }
     },
     [notify, reload]
@@ -233,7 +235,7 @@ export function useGroomer() {
   return {
     status,
     statusError,
-    retryStatus: loadQuietly,
+    retryStatus: loadGroomerQuietly,
     view,
     setView,
     entries,

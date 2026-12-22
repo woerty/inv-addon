@@ -334,3 +334,26 @@ async def test_a_placeholder_is_not_remembered_as_an_ean(session, fake_client):
     await session.commit()
     assert (await session.get(PicnicProduct, "s100", populate_existing=True)).ean == "b1"
     assert (await session.scalar(select(InventoryItem))).quantity == 3
+
+
+@pytest.mark.asyncio
+async def test_a_product_on_several_lines_is_booked_in_completely(session, fake_client):
+    """Picnic has a line per unit for some products."""
+    line = {"type": "ORDER_LINE", "price": 109, "items": [
+        {"type": "ORDER_ARTICLE", "id": "s100", "name": "Vollmilch", "decorators": [{"type": "QUANTITY", "quantity": 1}]},
+    ]}
+    fake_client.delivery_details = {"del-1": {"delivery_id": "del-1", "orders": [{"items": [line, line, line]}]}}
+
+    items = (await fetch_import_candidates(session, fake_client)).deliveries[0].items
+    assert [(i.picnic_id, i.ordered_quantity) for i in items] == [("s100", 3)]
+
+    await commit_import_decisions(session, fake_client, "del-1", [ImportDecision(picnic_id="s100", action="create_new")])
+    row = await session.scalar(select(InventoryItem).where(InventoryItem.barcode == "picnic:s100"))
+    assert row.quantity == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status, offered", [("COMPLETED", 1), ("CURRENT", 0), ("CANCELLED", 0)])
+async def test_only_what_was_delivered_can_be_booked_in(session, fake_client, status, offered):
+    fake_client.deliveries_summary = [{"delivery_id": "del-1", "status": status}]
+    assert len((await fetch_import_candidates(session, fake_client)).deliveries) == offered

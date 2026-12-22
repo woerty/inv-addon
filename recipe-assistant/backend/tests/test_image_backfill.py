@@ -158,10 +158,7 @@ async def test_a_press_is_answered_at_once_and_the_work_goes_on(shop, press, ima
     assert ended["message"] == "4 Produkte nachgeschlagen: 4 Bilder aktualisiert (Inventar: 4, Picnic-Produkte: 0)."
     assert shop.looked_up == ["b1", "b2", "b3", "b4"]
 
-    gate.clear()                            # or it may be over within the first answer
-    await press()
-    gate.set()
-    await images._task
+    monkeypatch.setattr(image_backfill, "ANSWER_WITHIN_S", 60)  # answered when it is over
     assert (await press())["updated"] == 0  # the same pictures
     assert shop.looked_up == ["b1", "b2", "b3", "b4"] * 2
 

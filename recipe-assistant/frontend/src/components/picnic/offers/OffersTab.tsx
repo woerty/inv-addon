@@ -1,68 +1,16 @@
 import { useMemo, useState } from "react";
-import {
-  Box, Card, CardActionArea, CardContent, CardMedia, Chip,
-  CircularProgress, Grid, Stack, TextField, Typography,
-} from "@mui/material";
+import { Box, InputAdornment, TextField, Typography } from "@mui/material";
+import SearchIcon from "@mui/icons-material/Search";
 import { usePicnicOffers } from "../../../hooks/usePicnicOffers";
 import { useRegisterRefresh } from "../../RefreshProvider";
-import { formatPrice } from "../../../utils/format";
-import { PICNIC_IMG_BG } from "../../../utils/picnic";
-import type { OfferItem } from "../../../types";
+import EmptyState from "../../common/EmptyState";
+import ErrorState from "../../common/ErrorState";
+import LoadingState from "../../common/LoadingState";
+import ProductGrid from "../ProductGrid";
 
-const imgUrl = (imageId: string | null, size = "medium") =>
-  imageId
-    ? `https://storefront-prod.de.picnicinternational.com/static/images/${imageId}/${size}.png`
-    : undefined;
-
-function OfferCard({ offer, onClick }: { offer: OfferItem; onClick: (id: string) => void }) {
-  const onSale = offer.original_price_cents != null && offer.price_cents != null;
-  return (
-    <Card sx={{ height: "100%", display: "flex", flexDirection: "column" }}>
-      <CardActionArea onClick={() => onClick(offer.picnic_id)} sx={{ flex: 1, position: "relative" }}>
-        {offer.promo_label && (
-          <Chip
-            label={offer.promo_label}
-            size="small"
-            color="error"
-            sx={{ position: "absolute", top: 6, left: 6, zIndex: 1, fontWeight: 600 }}
-          />
-        )}
-        <CardMedia
-          component="img"
-          height="140"
-          image={imgUrl(offer.image_id)}
-          alt={offer.name}
-          sx={{ objectFit: "contain", p: 1, bgcolor: PICNIC_IMG_BG }}
-        />
-        <CardContent sx={{ pb: 1 }}>
-          <Typography variant="body2" fontWeight={500} noWrap>{offer.name}</Typography>
-          <Stack direction="row" spacing={0.75} alignItems="baseline" sx={{ mt: 0.5 }}>
-            {offer.price_cents != null && (
-              <Typography variant="body2" fontWeight={700} color={onSale ? "error.main" : "text.primary"}>
-                {formatPrice(offer.price_cents)}
-              </Typography>
-            )}
-            {onSale && (
-              <Typography variant="caption" color="text.secondary" sx={{ textDecoration: "line-through" }}>
-                {formatPrice(offer.original_price_cents)}
-              </Typography>
-            )}
-            {offer.unit_quantity && (
-              <Typography variant="caption" color="text.secondary">· {offer.unit_quantity}</Typography>
-            )}
-          </Stack>
-        </CardContent>
-      </CardActionArea>
-    </Card>
-  );
-}
-
-interface OffersTabProps {
-  onProductClick: (picnicId: string) => void;
-}
-
-export default function OffersTab({ onProductClick }: OffersTabProps) {
-  const { offers, loading, refetch } = usePicnicOffers();
+/** Picnic's current offers. */
+export default function OffersTab() {
+  const { offers, loading, error, refetch } = usePicnicOffers();
   const [filter, setFilter] = useState("");
   useRegisterRefresh(refetch);
 
@@ -71,31 +19,29 @@ export default function OffersTab({ onProductClick }: OffersTabProps) {
     return q ? offers.filter(o => o.name.toLowerCase().includes(q)) : offers;
   }, [offers, filter]);
 
-  if (loading) return <Box display="flex" justifyContent="center" py={8}><CircularProgress /></Box>;
-
-  if (offers.length === 0) {
-    return <Typography color="text.secondary" sx={{ py: 4 }}>Aktuell keine Angebote.</Typography>;
-  }
+  if (loading) return <LoadingState />;
+  if (error) return <ErrorState message={error} onRetry={refetch} />;
+  if (offers.length === 0) return <EmptyState title="Gerade gibt es keine Angebote" />;
 
   return (
-    <Box>
-      <Stack direction="row" justifyContent="space-between" alignItems="center" sx={{ mb: 2 }} spacing={2}>
+    <>
+      <Box sx={{ display: "flex", alignItems: "center", gap: 2, mb: 2 }}>
         <TextField
-          size="small"
-          placeholder="Angebote filtern…"
+          type="search"
+          placeholder="Angebote filtern"
           value={filter}
           onChange={e => setFilter(e.target.value)}
-          sx={{ flex: 1, maxWidth: 320 }}
+          sx={{ flex: 1, maxWidth: 480, "& .MuiInputBase-root": { height: 48 } }}
+          slotProps={{
+            htmlInput: { "aria-label": "Angebote filtern" },
+            input: { startAdornment: <InputAdornment position="start"><SearchIcon /></InputAdornment> },
+          }}
         />
-        <Typography variant="caption" color="text.secondary">{visible.length} Angebote</Typography>
-      </Stack>
-      <Grid container spacing={1.5}>
-        {visible.map(offer => (
-          <Grid key={offer.picnic_id} item xs={6} sm={4} md={3}>
-            <OfferCard offer={offer} onClick={onProductClick} />
-          </Grid>
-        ))}
-      </Grid>
-    </Box>
+        <Typography variant="body2" color="text.secondary" sx={{ flexShrink: 0 }}>
+          {visible.length === 1 ? "1 Angebot" : `${visible.length} Angebote`}
+        </Typography>
+      </Box>
+      {visible.length > 0 ? <ProductGrid products={visible} /> : <EmptyState title="Kein Angebot passt dazu" />}
+    </>
   );
 }

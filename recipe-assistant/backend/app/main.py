@@ -1,15 +1,17 @@
 import asyncio
+import re
 from contextlib import asynccontextmanager, suppress
+from html import escape
 from pathlib import Path
 
-from fastapi import FastAPI, Request
-from fastapi.responses import FileResponse, JSONResponse
-from fastapi.staticfiles import StaticFiles
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 
 from app.config import get_settings
 from app.database import Base, async_session, engine
 from app.routers import (
     assistant,
+    assistant_threads,
     cats,
     dashboard,
     groomer,
@@ -23,6 +25,8 @@ from app.routers import (
 from app.same_origin import SameOriginOnly
 from app.services.ass3_link import ensure_log_output, start_ass3_link
 from app.services.assistant.cart_fill import end_interrupted_fills, stop_fills
+from app.services.assistant.hub import hub
+from app.services.assistant.loop import end_interrupted_turns
 from app.services.cart_claim import CartConflict
 from app.services.groomer.runner import cancel_runs, groom_forever
 from app.services.image_backfill import get_image_backfill
@@ -64,6 +68,7 @@ async def lifespan(app: FastAPI):
             await conn.run_sync(Base.metadata.create_all)
 
     carts_task = asyncio.create_task(end_interrupted_fills(async_session))
+    turns_task = asyncio.create_task(end_interrupted_turns(async_session))
     settings = get_settings()
     restock_task = None
     if settings.picnic_email and settings.picnic_password:
@@ -73,15 +78,19 @@ async def lifespan(app: FastAPI):
     if settings.groomer_enabled:
         groom_task = asyncio.create_task(groom_forever())
     yield
-    for task in (carts_task, restock_task, ass3_task, groom_task):
+    # First what starts something by itself. Then what still has to write how it ended,
+    # for whoever looks after the restart: supervisord kills what takes longer than 10 s.
+    # What the rest loses is made up for, by the next run or the next press of a button.
+    for task in (carts_task, turns_task, restock_task, ass3_task, groom_task):
         if task is not None:
             task.cancel()
             with suppress(asyncio.CancelledError):
                 await task
-    await cancel_runs()  # runs started by hand ("Jetzt pflegen")
-    await get_image_backfill().aclose()
-    await get_api_queue().aclose()
+    await hub.close()
     await stop_fills()
+    await cancel_runs()  # runs started by hand ("Jetzt pflegen")
+    await get_api_queue().aclose()
+    await get_image_backfill().aclose()
 
 
 app = FastAPI(title="Recipe Assistant API", version="2.0.0", lifespan=lifespan)
@@ -111,6 +120,7 @@ async def cart_conflict(_: Request, exc: CartConflict) -> JSONResponse:
 app.include_router(inventory.router, prefix="/api/inventory", tags=["inventory"])
 app.include_router(storage.router, prefix="/api/storage-locations", tags=["storage"])
 app.include_router(assistant.router, prefix="/api/assistant", tags=["assistant"])
+app.include_router(assistant_threads.router, prefix="/api/assistant", tags=["assistant"])
 app.include_router(persons.router, prefix="/api/persons", tags=["persons"])
 app.include_router(picnic.router, prefix="/api/picnic", tags=["picnic"])
 app.include_router(
@@ -123,14 +133,43 @@ app.include_router(cats.router, prefix="/api/cats", tags=["cats"])
 app.include_router(planner.router, prefix="/api/planner", tags=["planner"])
 app.include_router(groomer.router, prefix="/api/groomer", tags=["groomer"])
 
-# Serve frontend static files in production
-FRONTEND_DIR = Path(__file__).parent.parent.parent / "frontend" / "build"
-if FRONTEND_DIR.exists():
+# --- The built frontend ---
 
-    @app.get("/{full_path:path}")
-    async def spa_fallback(request: Request, full_path: str):
-        """Serve index.html for all non-API routes (SPA routing)."""
-        file_path = (FRONTEND_DIR / full_path).resolve()
-        if file_path.is_relative_to(FRONTEND_DIR) and file_path.is_file():
-            return FileResponse(file_path)
-        return FileResponse(FRONTEND_DIR / "index.html")
+#: Looked up per request, so tests can point it elsewhere.
+FRONTEND_DIR = Path(__file__).parent.parent.parent / "frontend" / "build"
+
+_INGRESS_PATH = re.compile(r"/[A-Za-z0-9_\-/]*")
+
+
+def render_index(request: Request) -> str:
+    """index.html with the app's base path as its <base href>.
+
+    The page is the same for every route, and its relative asset paths, the
+    router and the API client all start from document.baseURI. Without the
+    element that is the address of the route, so reloading a sub-page would
+    look for everything below it. Home Assistant's ingress names the prefix it
+    serves the app under in X-Ingress-Path; everywhere else the app is at "/".
+    """
+    path = request.headers.get("X-Ingress-Path", "")
+    # "//name" fits the pattern, but the browser would take it for a host.
+    if not _INGRESS_PATH.fullmatch(path) or path.startswith("//"):
+        path = "/"
+    base = escape(path.rstrip("/") + "/")
+    page = (FRONTEND_DIR / "index.html").read_text(encoding="utf-8")
+    return page.replace("<head>", f'<head>\n    <base href="{base}">', 1)
+
+
+@app.get("/{full_path:path}")
+async def spa_fallback(request: Request, full_path: str):
+    """A file of the built frontend, else index.html (routing is the browser's)."""
+    if full_path == "api" or full_path.startswith("api/"):
+        raise HTTPException(status_code=404)  # no such endpoint: not a page either
+    root = FRONTEND_DIR.resolve()
+    index = root / "index.html"
+    file_path = (root / full_path).resolve()
+    if file_path != index and file_path.is_relative_to(root) and file_path.is_file():
+        return FileResponse(file_path)
+    if not index.is_file():
+        raise HTTPException(status_code=404)  # no frontend built (dev server, tests)
+    # It names the hashed assets of this build, so it must be asked for again.
+    return HTMLResponse(render_index(request), headers={"Cache-Control": "no-cache"})

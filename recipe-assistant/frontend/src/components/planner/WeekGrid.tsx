@@ -1,55 +1,30 @@
-import { forwardRef, Fragment, type HTMLAttributes } from "react";
-import { Box, IconButton, Paper, Tooltip, Typography, useMediaQuery } from "@mui/material";
-import { useTheme } from "@mui/material/styles";
+import { forwardRef, Fragment, useState, type HTMLAttributes, type KeyboardEvent, type Ref } from "react";
+import { Box, Button, IconButton, Paper, Tooltip, Typography } from "@mui/material";
+import { alpha } from "@mui/material/styles";
 import AddIcon from "@mui/icons-material/Add";
 import CheckIcon from "@mui/icons-material/Check";
 import CloseIcon from "@mui/icons-material/Close";
+import ExpandLessIcon from "@mui/icons-material/ExpandLess";
+import ExpandMoreIcon from "@mui/icons-material/ExpandMore";
 import NotesIcon from "@mui/icons-material/Notes";
 import { useDraggable, useDroppable } from "@dnd-kit/core";
 import type { MealSlot, Person, PlanEntry } from "../../types";
-import {
-  SLOTS,
-  SLOT_LABELS,
-  cellId,
-  dayMonth,
-  today,
-  weekdayLong,
-  weekdayShort,
-} from "./plannerUtils";
+import { formatDayMonth, formatWeekday } from "../../utils/format";
+import PersonDot from "./PersonDot";
+import { SLOTS, SLOT_LABELS, cellId, weekdayShort } from "./plannerUtils";
 
 /** What a drag carries; read back in the page's onDragEnd. */
 export type DragData =
   | { kind: "entry"; entry: PlanEntry }
   | { kind: "dish"; dishId: number; title: string };
 
-export const PersonDot = ({ name, color, size = 18 }: { name: string; color: string; size?: number }) => (
-  <Tooltip title={name}>
-    <Box
-      component="span"
-      sx={{
-        width: size,
-        height: size,
-        borderRadius: "50%",
-        bgcolor: color,
-        color: "#111",
-        fontSize: size * 0.6,
-        fontWeight: 700,
-        lineHeight: 1,
-        display: "inline-flex",
-        alignItems: "center",
-        justifyContent: "center",
-        flexShrink: 0,
-      }}
-    >
-      {name.trim().charAt(0).toUpperCase()}
-    </Box>
-  </Tooltip>
-);
-
 interface CardProps extends HTMLAttributes<HTMLDivElement> {
   entry: PlanEntry;
   persons: Person[];
   colors: Record<number, string>;
+  /** Across the whole list of a day instead of in a narrow cell: the note is
+   *  written out, the buttons are made for a finger. */
+  wide?: boolean;
   /** The original stays in place, faded, while its copy follows the pointer. */
   ghost?: boolean;
   /** The copy that follows the pointer. */
@@ -62,100 +37,130 @@ interface CardProps extends HTMLAttributes<HTMLDivElement> {
 const noDrag = {
   onMouseDown: (e: React.MouseEvent) => e.stopPropagation(),
   onTouchStart: (e: React.TouchEvent) => e.stopPropagation(),
+  onKeyDown: (e: React.KeyboardEvent) => e.stopPropagation(),
 };
 
+/** Small beside a mouse, 44 px under a finger. */
+const cardButton = (wide?: boolean) =>
+  wide
+    ? { width: 44, height: 44 }
+    : { width: 26, height: 26, p: 0, "@media (pointer: coarse)": { width: 44, height: 44 } };
+
 export const EntryCard = forwardRef<HTMLDivElement, CardProps>(
-  ({ entry, persons, colors, ghost, floating, onAccept, onDiscard, ...rest }, ref) => (
-    <Box
-      ref={ref}
-      {...rest}
-      sx={{
-        p: "5px 7px",
-        borderRadius: 1.5,
-        bgcolor: entry.proposed ? "rgba(255, 152, 0, 0.10)" : "#2a2a2a",
-        border: "1px solid",
-        borderStyle: entry.proposed ? "dashed" : "solid",
-        borderColor: entry.proposed ? "secondary.main" : "transparent",
-        opacity: ghost ? 0.3 : 1,
-        boxShadow: floating ? "0 6px 20px rgba(0,0,0,0.6)" : "none",
-        cursor: floating ? "grabbing" : "grab",
-        userSelect: "none",
-        // Lets the page scroll under a finger; a long press starts the drag.
-        touchAction: "manipulation",
-        "&:hover": { bgcolor: entry.proposed ? "rgba(255, 152, 0, 0.16)" : "#333" },
-      }}
-    >
-      <Typography
-        variant="body2"
+  ({ entry, persons, colors, wide, ghost, floating, onAccept, onDiscard, ...rest }, ref) => {
+    const dots = persons
+      .filter((p) => entry.person_ids.includes(p.id))
+      .map((p) => (
+        <PersonDot key={p.id} name={p.name} color={colors[p.id] ?? "text.secondary"} size={wide ? 20 : 18} />
+      ));
+    const servings = entry.servings != null ? `${entry.servings} Port.` : "";
+    const answers = entry.proposed && onAccept && onDiscard && (
+      <Box sx={{ ml: "auto", display: "flex", flexShrink: 0 }}>
+        <Tooltip title="Vorschlag übernehmen">
+          <IconButton
+            color="success"
+            aria-label={`Vorschlag ${entry.title} übernehmen`}
+            sx={cardButton(wide)}
+            {...noDrag}
+            onClick={(e) => {
+              e.stopPropagation();
+              onAccept(entry);
+            }}
+          >
+            <CheckIcon sx={{ fontSize: wide ? 22 : 17 }} />
+          </IconButton>
+        </Tooltip>
+        <Tooltip title="Vorschlag verwerfen">
+          <IconButton
+            aria-label={`Vorschlag ${entry.title} verwerfen`}
+            sx={cardButton(wide)}
+            {...noDrag}
+            onClick={(e) => {
+              e.stopPropagation();
+              onDiscard(entry);
+            }}
+          >
+            <CloseIcon sx={{ fontSize: wide ? 22 : 17 }} />
+          </IconButton>
+        </Tooltip>
+      </Box>
+    );
+    return (
+      <Box
+        ref={ref}
+        {...rest}
         sx={{
-          fontWeight: 600,
-          lineHeight: 1.25,
-          display: "-webkit-box",
-          WebkitLineClamp: 3,
-          WebkitBoxOrient: "vertical",
-          overflow: "hidden",
-          overflowWrap: "anywhere",
+          p: wide ? "6px 10px" : "5px 7px",
+          borderRadius: 1.5,
+          bgcolor: (theme) => (entry.proposed ? alpha(theme.palette.secondary.main, 0.1) : theme.palette.background.tile),
+          border: "1px solid",
+          borderStyle: entry.proposed ? "dashed" : "solid",
+          borderColor: entry.proposed ? "secondary.main" : "transparent",
+          opacity: ghost ? 0.3 : 1,
+          boxShadow: floating ? 8 : "none",
+          cursor: floating ? "grabbing" : "grab",
+          userSelect: "none",
+          WebkitTouchCallout: "none",
+          // Lets the page scroll under a finger; a long press starts the drag.
+          touchAction: "manipulation",
+          "&:hover": {
+            bgcolor: (theme) =>
+              entry.proposed ? alpha(theme.palette.secondary.main, 0.16) : theme.palette.background.tileHover,
+          },
+          ...(wide && { display: "flex", alignItems: "center", gap: 1, minHeight: 44 }),
         }}
       >
-        {entry.title}
-      </Typography>
-      <Box sx={{ display: "flex", alignItems: "center", gap: 0.4, mt: 0.5, minHeight: 18 }}>
-        {persons
-          .filter((p) => entry.person_ids.includes(p.id))
-          .map((p) => (
-            <PersonDot key={p.id} name={p.name} color={colors[p.id] ?? "#888"} />
-          ))}
-        {entry.servings != null && (
-          <Typography variant="caption" color="text.secondary" sx={{ ml: 0.3, lineHeight: 1 }}>
-            {entry.servings} Port.
+        <Box sx={{ flex: 1, minWidth: 0 }}>
+          <Typography
+            variant="body2"
+            sx={{
+              fontWeight: 600,
+              lineHeight: wide ? 1.35 : 1.25,
+              ...(!wide && { fontSize: "0.8125rem" }),
+              display: "-webkit-box",
+              WebkitLineClamp: 3,
+              WebkitBoxOrient: "vertical",
+              overflow: "hidden",
+              overflowWrap: "anywhere",
+              hyphens: "auto",
+            }}
+          >
+            {entry.title}
           </Typography>
-        )}
-        {entry.note && (
-          <Tooltip title={entry.note}>
-            <NotesIcon sx={{ fontSize: 15, color: "text.secondary", ml: 0.3 }} />
-          </Tooltip>
-        )}
-        {entry.proposed && onAccept && onDiscard && (
-          <Box sx={{ ml: "auto", display: "flex" }}>
-            <Tooltip title="Vorschlag übernehmen">
-              <IconButton
-                size="small"
-                color="success"
-                sx={{ p: 0.2 }}
-                {...noDrag}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onAccept(entry);
-                }}
-              >
-                <CheckIcon sx={{ fontSize: 17 }} />
-              </IconButton>
-            </Tooltip>
-            <Tooltip title="Vorschlag verwerfen">
-              <IconButton
-                size="small"
-                sx={{ p: 0.2 }}
-                {...noDrag}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onDiscard(entry);
-                }}
-              >
-                <CloseIcon sx={{ fontSize: 17 }} />
-              </IconButton>
-            </Tooltip>
+          {wide && (servings || entry.note) && (
+            <Typography variant="caption" color="text.secondary" component="div" sx={{ overflowWrap: "anywhere" }}>
+              {[servings, entry.note].filter(Boolean).join(" · ")}
+            </Typography>
+          )}
+        </Box>
+        {wide ? (
+          <>
+            <Box sx={{ display: "flex", gap: 0.5, flexShrink: 0 }}>{dots}</Box>
+            {answers}
+          </>
+        ) : (
+          <Box sx={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 0.4, mt: 0.5, minHeight: 18 }}>
+            {dots}
+            {servings && (
+              <Typography variant="caption" color="text.secondary" sx={{ ml: 0.3, lineHeight: 1 }}>
+                {servings}
+              </Typography>
+            )}
+            {entry.note && (
+              <Tooltip title={entry.note}>
+                <NotesIcon sx={{ fontSize: 15, color: "text.secondary", ml: 0.3 }} />
+              </Tooltip>
+            )}
+            {answers}
           </Box>
         )}
       </Box>
-    </Box>
-  )
+    );
+  }
 );
 EntryCard.displayName = "EntryCard";
 
-interface GridProps {
-  days: string[];
-  /** Already filtered to what should be visible. */
-  entries: PlanEntry[];
+interface CellHandlers {
   persons: Person[];
   colors: Record<number, string>;
   onOpen: (entry: PlanEntry) => void;
@@ -164,9 +169,18 @@ interface GridProps {
   onDiscard: (entry: PlanEntry) => void;
 }
 
-type CellHandlers = Pick<GridProps, "persons" | "colors" | "onOpen" | "onAdd" | "onAccept" | "onDiscard">;
+interface GridProps extends CellHandlers {
+  days: string[];
+  /** Already filtered to what should be visible. */
+  entries: PlanEntry[];
+  now: string;
+  /** Days side by side; without it they stand below each other. */
+  wide: boolean;
+  /** The card of today, where the days stand below each other. */
+  todayRef: Ref<HTMLDivElement>;
+}
 
-const DraggableEntry = ({ entry, ...handlers }: { entry: PlanEntry } & CellHandlers) => {
+const DraggableEntry = ({ entry, wide, ...handlers }: { entry: PlanEntry; wide?: boolean } & CellHandlers) => {
   const data: DragData = { kind: "entry", entry };
   const { attributes, listeners, setNodeRef, isDragging } = useDraggable({
     id: `entry:${entry.id}`,
@@ -178,114 +192,164 @@ const DraggableEntry = ({ entry, ...handlers }: { entry: PlanEntry } & CellHandl
       {...listeners}
       {...attributes}
       entry={entry}
+      wide={wide}
       persons={handlers.persons}
       colors={handlers.colors}
       ghost={isDragging}
       onAccept={handlers.onAccept}
       onDiscard={handlers.onDiscard}
       onClick={() => handlers.onOpen(entry)}
+      onKeyDown={(e: KeyboardEvent) => {
+        if (e.key === "Enter") handlers.onOpen(entry);
+      }}
     />
   );
 };
 
-const Cell = ({
-  day,
-  slot,
-  entries,
-  ...handlers
-}: { day: string; slot: MealSlot; entries: PlanEntry[] } & CellHandlers) => {
-    const { setNodeRef, isOver } = useDroppable({ id: cellId(day, slot), data: { day, slot } });
-    const isToday = day === today();
-    return (
-      <Box
-        ref={setNodeRef}
-        sx={{
-          flex: 1,
-          minWidth: 0,
-          minHeight: { xs: 46, md: 104 },
-          p: 0.5,
-          borderRadius: 2,
-          border: "1px solid",
-          borderColor: isOver ? "primary.main" : "divider",
-          bgcolor: isOver
-            ? "rgba(3, 169, 244, 0.14)"
+type CellProps = { day: string; slot: MealSlot; entries: PlanEntry[] } & CellHandlers;
+
+const addLabel = (day: string, slot: MealSlot) => `Eintrag hinzufügen: ${formatWeekday(day)} ${SLOT_LABELS[slot]}`;
+
+/** A cell of the grid. */
+const Cell = ({ day, slot, entries, isToday, ...handlers }: CellProps & { isToday: boolean }) => {
+  const { setNodeRef, isOver } = useDroppable({ id: cellId(day, slot), data: { day, slot } });
+  return (
+    <Box
+      ref={setNodeRef}
+      sx={{
+        flex: 1,
+        minWidth: 0,
+        minHeight: 104,
+        p: 0.5,
+        borderRadius: 2,
+        border: "1px solid",
+        borderColor: isOver ? "primary.main" : "divider",
+        bgcolor: (theme) =>
+          isOver
+            ? alpha(theme.palette.primary.main, 0.14)
             : isToday
-              ? "rgba(3, 169, 244, 0.05)"
-              : "background.paper",
-          display: "flex",
-          flexDirection: "column",
-          gap: 0.5,
-          transition: "background-color 120ms, border-color 120ms",
-          "&:hover .planner-add": { opacity: 1 },
+              ? alpha(theme.palette.primary.main, 0.05)
+              : theme.palette.background.paper,
+        display: "flex",
+        flexDirection: "column",
+        gap: 0.5,
+        transition: "background-color 120ms, border-color 120ms",
+        "&:hover .planner-add": { opacity: 1 },
+      }}
+    >
+      {entries.map((entry) => (
+        <DraggableEntry key={entry.id} entry={entry} {...handlers} />
+      ))}
+      <IconButton
+        className="planner-add"
+        size="small"
+        aria-label={addLabel(day, slot)}
+        onClick={() => handlers.onAdd(day, slot)}
+        sx={{
+          alignSelf: "center",
+          mt: entries.length ? 0 : "auto",
+          mb: entries.length ? 0 : "auto",
+          p: 0.3,
+          // On hover, and always visible where there is none (touch).
+          opacity: 0,
+          "&:focus-visible": { opacity: 1 },
+          "@media (hover: none)": { opacity: 0.7, width: 44, height: 44 },
+          transition: "opacity 120ms",
         }}
       >
-        {entries.map((entry) => (
-          <DraggableEntry key={entry.id} entry={entry} {...handlers} />
-        ))}
-        <IconButton
-          className="planner-add"
-          size="small"
-          aria-label={`Eintrag hinzufügen: ${weekdayLong(day)} ${SLOT_LABELS[slot]}`}
-          onClick={() => handlers.onAdd(day, slot)}
-          sx={{
-            alignSelf: "center",
-            mt: entries.length ? 0 : "auto",
-            mb: entries.length ? 0 : "auto",
-            p: 0.3,
-            // Always visible where there is no hover (touch); on hover otherwise.
-            opacity: { xs: 0.55, md: 0 },
-            "@media (hover: none)": { opacity: 0.55 },
-            transition: "opacity 120ms",
-          }}
-        >
-          <AddIcon fontSize="small" />
-        </IconButton>
-      </Box>
-    );
+        <AddIcon fontSize="small" />
+      </IconButton>
+    </Box>
+  );
 };
 
-const SlotLabel = ({ slot }: { slot: MealSlot }) => (
-  <Typography
-    variant="caption"
-    color="text.secondary"
-    sx={{ fontWeight: 700, textTransform: "uppercase", letterSpacing: "0.06em", pt: 0.8 }}
-  >
-    {SLOT_LABELS[slot]}
-  </Typography>
-);
+/** One meal of a day in the list: its name and the plus in one line, what
+ *  there is to eat below. */
+const Meal = ({ day, slot, entries, ...handlers }: CellProps) => {
+  const { setNodeRef, isOver } = useDroppable({ id: cellId(day, slot), data: { day, slot } });
+  return (
+    <Box
+      ref={setNodeRef}
+      sx={{
+        px: 1,
+        pb: entries.length ? 1 : 0,
+        borderTop: 1,
+        borderColor: "divider",
+        bgcolor: (theme) => (isOver ? alpha(theme.palette.primary.main, 0.14) : "transparent"),
+        transition: "background-color 120ms",
+      }}
+    >
+      <Box sx={{ display: "flex", alignItems: "center", pl: 0.5 }}>
+        <Typography variant="body2" color="text.secondary" sx={{ flex: 1 }}>
+          {SLOT_LABELS[slot]}
+        </Typography>
+        <IconButton
+          aria-label={addLabel(day, slot)}
+          onClick={() => handlers.onAdd(day, slot)}
+          sx={{ width: 44, height: 44, color: "text.secondary" }}
+        >
+          <AddIcon />
+        </IconButton>
+      </Box>
+      <Box sx={{ display: "flex", flexDirection: "column", gap: 0.75 }}>
+        {entries.map((entry) => (
+          <DraggableEntry key={entry.id} entry={entry} wide {...handlers} />
+        ))}
+      </Box>
+    </Box>
+  );
+};
 
-/** The week as a grid: days across, meals down. On narrow screens the days
- *  stack and each shows its three meals as rows. */
-const WeekGrid = ({ days, entries, ...handlers }: GridProps) => {
-  const theme = useTheme();
-  const wide = useMediaQuery(theme.breakpoints.up("md"), { noSsr: true });
-  const now = today();
+/** The week as a grid, days across and meals down; on narrow screens as a
+ *  list of days, those of the current week that are over folded away. */
+const WeekGrid = ({ days, entries, now, wide, todayRef, ...handlers }: GridProps) => {
+  const [allDays, setAllDays] = useState(false);
 
   const inCell = (day: string, slot: MealSlot) =>
     entries.filter((e) => e.day === day && e.slot === slot);
 
   if (!wide) {
+    const over = days.includes(now) ? days.filter((day) => day < now).length : 0;
     return (
       <Box>
-        {days.map((day) => (
+        {over > 0 && (
+          <Button
+            fullWidth
+            color="inherit"
+            aria-expanded={allDays}
+            endIcon={allDays ? <ExpandLessIcon /> : <ExpandMoreIcon />}
+            onClick={() => setAllDays((all) => !all)}
+            sx={{ minHeight: 44, mb: 1, color: "text.secondary" }}
+          >
+            {allDays
+              ? "Frühere Tage ausblenden"
+              : over === 1
+                ? "1 früheren Tag anzeigen"
+                : `${over} frühere Tage anzeigen`}
+          </Button>
+        )}
+        {days.slice(allDays ? 0 : over).map((day) => (
           <Paper
             key={day}
+            ref={day === now ? todayRef : undefined}
             variant="outlined"
-            sx={{ p: 1, mb: 1, borderColor: day === now ? "primary.main" : "divider" }}
+            sx={{
+              mb: 1.5,
+              overflow: "hidden",
+              scrollMarginTop: "8px",
+              ...(day === now && { borderColor: "primary.main" }),
+            }}
           >
             <Typography
               variant="subtitle1"
-              sx={{ fontWeight: 700, mb: 0.5, color: day === now ? "primary.main" : "text.primary" }}
+              component="h2"
+              sx={{ fontWeight: 700, px: 1.5, py: 1, color: day === now ? "primary.main" : "text.primary" }}
             >
-              {weekdayLong(day)}, {dayMonth(day)}
+              {day === now && "Heute · "}
+              {formatWeekday(day)}, {formatDayMonth(day)}
             </Typography>
             {SLOTS.map((slot) => (
-              <Box key={slot} sx={{ display: "flex", gap: 1, mb: 0.5 }}>
-                <Box sx={{ width: 92, flexShrink: 0 }}>
-                  <SlotLabel slot={slot} />
-                </Box>
-                <Cell day={day} slot={slot} entries={inCell(day, slot)} {...handlers} />
-              </Box>
+              <Meal key={slot} day={day} slot={slot} entries={inCell(day, slot)} {...handlers} />
             ))}
           </Paper>
         ))}
@@ -315,15 +379,21 @@ const WeekGrid = ({ days, entries, ...handlers }: GridProps) => {
             variant="body2"
             sx={{ fontWeight: 700, color: day === now ? "primary.main" : "text.primary" }}
           >
-            {dayMonth(day)}
+            {formatDayMonth(day)}
           </Typography>
         </Box>
       ))}
       {SLOTS.map((slot) => (
         <Fragment key={slot}>
-          <SlotLabel slot={slot} />
+          <Typography
+            variant="caption"
+            color="text.secondary"
+            sx={{ fontWeight: 700, textTransform: "uppercase", letterSpacing: "0.06em", pt: 0.8 }}
+          >
+            {SLOT_LABELS[slot]}
+          </Typography>
           {days.map((day) => (
-            <Cell key={day} day={day} slot={slot} entries={inCell(day, slot)} {...handlers} />
+            <Cell key={day} day={day} slot={slot} isToday={day === now} entries={inCell(day, slot)} {...handlers} />
           ))}
         </Fragment>
       ))}

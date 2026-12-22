@@ -87,3 +87,54 @@ async def test_dashboard_pin_toggle(client: AsyncClient):
     resp = await client.patch("/api/dashboard/pin/222")
     assert resp.status_code == 200
     assert resp.json()["is_pinned"] is False
+
+
+async def _log(**entry) -> None:
+    from tests.conftest import TestingSessionLocal
+
+    async with TestingSessionLocal() as db:
+        db.add(InventoryLog(**entry))
+        await db.commit()
+
+
+async def test_activity_times_are_moments(client: AsyncClient):
+    """Without an offset the browser takes them for its own local time: where
+    the database keeps UTC, a fresh scan was "vor 1 h" in winter."""
+    await _log(barcode="111", action="scan-in", details="new item")  # stamped by the database
+
+    entry = (await client.get("/api/dashboard/summary")).json()["recent_activity"][0]
+
+    at = datetime.fromisoformat(entry["timestamp"])
+    assert at.utcoffset() == timedelta(0)
+    assert abs(datetime.now(UTC) - at) < timedelta(seconds=10)
+
+
+async def test_activity_names_an_article_that_is_gone(client: AsyncClient):
+    """Scanning the last one out deletes the row; the log keeps its name."""
+    await _log(barcode="4001", action="scan-out", details="removed last item", name="Naturjoghurt")
+    await _log(barcode="4002", action="remove", details="removed last item")  # from before names were kept
+
+    entries = (await client.get("/api/dashboard/summary")).json()["recent_activity"]
+
+    assert {e["barcode"]: e["product_name"] for e in entries} == {"4001": "Naturjoghurt", "4002": "4002"}
+
+
+async def test_activity_reaches_further_back(client: AsyncClient):
+    for number in range(20):
+        await _log(barcode=str(number), action="scan-out", quantity_before=2, quantity_after=1)
+
+    entries = (await client.get("/api/dashboard/activity")).json()
+
+    assert [e["barcode"] for e in entries] == [str(n) for n in reversed(range(20))]
+    assert (entries[0]["quantity_before"], entries[0]["quantity_after"]) == (2, 1)
+    assert len((await client.get("/api/dashboard/activity?limit=5")).json()) == 5
+
+
+async def test_product_history_times_are_moments(client: AsyncClient):
+    await _log(barcode="111", action="scan-in", details="new item")
+
+    history = (await client.get("/api/dashboard/product/111")).json()["history"]
+
+    at = datetime.fromisoformat(history[0]["timestamp"])
+    assert at.utcoffset() == timedelta(0)
+    assert abs(datetime.now(UTC) - at) < timedelta(seconds=10)

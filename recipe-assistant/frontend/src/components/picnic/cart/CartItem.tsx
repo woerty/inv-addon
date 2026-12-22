@@ -1,70 +1,82 @@
 import { useState } from "react";
-import { Box, IconButton, Stack, Typography } from "@mui/material";
-import AddIcon from "@mui/icons-material/Add";
-import RemoveIcon from "@mui/icons-material/Remove";
+import { Box, ButtonBase, IconButton, Typography } from "@mui/material";
 import DeleteOutlineIcon from "@mui/icons-material/DeleteOutline";
 import type { CartItem as CartItemType } from "../../../types";
-import { formatPrice } from "../../../utils/format";
-import { PICNIC_IMG_BG } from "../../../utils/picnic";
-
-const imgUrl = (imageId: string | null) =>
-  imageId
-    ? `https://storefront-prod.de.picnicinternational.com/static/images/${imageId}/small.png`
-    : undefined;
+import { errorText, formatPrice, isUndeliverable } from "../../../utils/format";
+import PicnicImage from "../../common/PicnicImage";
+import QuantityStepper from "../../common/QuantityStepper";
+import { useNotification } from "../../NotificationProvider";
 
 interface CartItemProps {
   item: CartItemType;
-  onAdd: (picnicId: string) => Promise<void>;
+  /** An order uses the cart: nothing can be changed. */
+  locked: boolean;
+  onAdd: (picnicId: string, count: number) => Promise<void>;
   onRemove: (picnicId: string, count: number) => Promise<void>;
   onClick: (picnicId: string) => void;
 }
 
-export default function CartItem({ item, onAdd, onRemove, onClick }: CartItemProps) {
+export default function CartItem({ item, locked, onAdd, onRemove, onClick }: CartItemProps) {
+  const { notify } = useNotification();
   const [busy, setBusy] = useState(false);
+  const gone = isUndeliverable(item.price_cents);
+  const disabled = busy || locked;
 
-  const handleAdd = async (e: React.MouseEvent) => {
-    e.stopPropagation();
+  const change = async (request: () => Promise<void>) => {
     setBusy(true);
-    try { await onAdd(item.picnic_id); } finally { setBusy(false); }
-  };
-
-  const handleRemove = async (e: React.MouseEvent) => {
-    e.stopPropagation();
-    setBusy(true);
-    try { await onRemove(item.picnic_id, 1); } finally { setBusy(false); }
-  };
-
-  const handleDelete = async (e: React.MouseEvent) => {
-    e.stopPropagation();
-    setBusy(true);
-    try { await onRemove(item.picnic_id, item.quantity); } finally { setBusy(false); }
+    try {
+      await request();
+    } catch (e) {
+      notify(errorText(e, "Der Warenkorb ließ sich nicht ändern."), "error");
+    } finally {
+      setBusy(false);
+    }
   };
 
   return (
-    <Stack
-      direction="row" alignItems="center" spacing={1.5}
-      sx={{ py: 1, px: 1, borderBottom: "1px solid", borderColor: "divider", cursor: "pointer" }}
-      onClick={() => onClick(item.picnic_id)}
-    >
-      {item.image_id && (
-        <Box component="img" src={imgUrl(item.image_id)} alt={item.name}
-          sx={{ width: 48, height: 48, objectFit: "contain", bgcolor: PICNIC_IMG_BG, borderRadius: 1, p: 0.5 }} />
-      )}
-      <Box flex={1} minWidth={0}>
-        <Typography variant="body2" noWrap fontWeight={500}>{item.name}</Typography>
-        <Typography variant="caption" color="text.secondary">
-          {item.unit_quantity} {item.price_cents != null && `· ${formatPrice(item.price_cents)}`}
-        </Typography>
+    <Box sx={{ py: 1, borderBottom: 1, borderColor: "divider" }}>
+      <Box sx={{ display: "flex", alignItems: "flex-start", gap: 1.5 }}>
+        <ButtonBase
+          onClick={() => onClick(item.picnic_id)}
+          sx={{ flex: 1, minWidth: 0, minHeight: 48, gap: 1.5, justifyContent: "flex-start", textAlign: "left", borderRadius: 1 }}
+        >
+          <PicnicImage imageId={item.image_id} size={48} />
+          <Box sx={{ flex: 1, minWidth: 0 }}>
+            <Typography variant="body2" sx={{ fontWeight: 600, overflowWrap: "anywhere" }}>
+              {item.name}
+            </Typography>
+            <Typography variant="caption" color="text.secondary">
+              {[item.unit_quantity, !gone && formatPrice(item.price_cents)].filter(Boolean).join(" · ")}
+            </Typography>
+          </Box>
+        </ButtonBase>
+        {!gone && (
+          <Typography variant="body2" sx={{ fontWeight: 600, flexShrink: 0, pt: 0.25 }}>
+            {formatPrice(item.total_price_cents)}
+          </Typography>
+        )}
       </Box>
-      <Stack direction="row" alignItems="center" spacing={0.5}>
-        <IconButton size="small" onClick={handleRemove} disabled={busy}><RemoveIcon fontSize="small" /></IconButton>
-        <Typography variant="body2" sx={{ minWidth: 24, textAlign: "center" }}>{item.quantity}</Typography>
-        <IconButton size="small" onClick={handleAdd} disabled={busy}><AddIcon fontSize="small" /></IconButton>
-        <IconButton size="small" onClick={handleDelete} disabled={busy} color="error"><DeleteOutlineIcon fontSize="small" /></IconButton>
-      </Stack>
-      <Typography variant="body2" fontWeight={600} sx={{ minWidth: 50, textAlign: "right" }}>
-        {formatPrice(item.total_price_cents)}
-      </Typography>
-    </Stack>
+      <Box sx={{ display: "flex", alignItems: "center", gap: 1, minHeight: 44, pl: 7.5 }}>
+        <Typography variant="body2" color="warning.main" sx={{ flex: 1, minWidth: 0, lineHeight: 1.3 }}>
+          {gone && "Für dieses Lieferfenster nicht lieferbar"}
+        </Typography>
+        <IconButton
+          aria-label={`${item.name} aus dem Warenkorb nehmen`}
+          title="Aus dem Warenkorb nehmen"
+          disabled={disabled}
+          onClick={() => change(() => onRemove(item.picnic_id, item.quantity))}
+          sx={{ width: 44, height: 44, color: gone ? "warning.main" : "text.secondary" }}
+        >
+          <DeleteOutlineIcon fontSize="small" />
+        </IconButton>
+        <QuantityStepper
+          value={item.quantity}
+          disabled={disabled}
+          onChange={(next) =>
+            change(() => (next > item.quantity ? onAdd(item.picnic_id, 1) : onRemove(item.picnic_id, 1)))
+          }
+        />
+      </Box>
+    </Box>
   );
 }

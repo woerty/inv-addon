@@ -8,6 +8,7 @@ from app.services.picnic.client import PicnicAPIError, get_picnic_client
 from app.services.picnic.pacing import pacer
 from app.main import app
 from app.models.inventory import InventoryItem
+from app.models.picnic import PicnicEanLink
 from app.services.groomer import runner
 from tests.conftest import TestingSessionLocal
 from tests.fixtures.picnic.fake_client import FakePicnicClient
@@ -357,6 +358,25 @@ async def test_product_detail_without_bundles_is_empty(client, override_picnic_c
     assert resp.json()["bundles"] == []
 
 
+async def test_stock_by_picnic_product(client, override_picnic_client):
+    async with TestingSessionLocal() as db:
+        db.add_all([
+            InventoryItem(barcode="4001", name="Vollmilch", quantity=2),
+            InventoryItem(barcode="4002", name="Vollmilch, anderer Hersteller", quantity=1),
+            InventoryItem(barcode="4003", name="Butter", quantity=0),
+            PicnicEanLink(ean="4001", picnic_id="s100", source="gtin"),
+            PicnicEanLink(ean="4002", picnic_id="s100", source="gtin"),
+            PicnicEanLink(ean="4003", picnic_id="s200", source="gtin"),
+        ])
+        await db.commit()
+
+    resp = await client.post("/api/picnic/stock", json={"picnic_ids": ["s100", "s200", "s300"]})
+
+    assert resp.status_code == 200
+    assert resp.json() == {"s100": 3}
+    assert (await client.get("/api/picnic/products/s100")).json()["inventory_quantity"] == 3
+
+
 # ── Delivery slots / checkout ─────────────────────────────────────────
 
 async def test_get_delivery_slots(client, override_picnic_client):
@@ -423,6 +443,46 @@ async def test_checkout_failure_returns_409(client, override_picnic_client):
     ]
     resp = await client.post("/api/picnic/cart/checkout")
     assert resp.status_code == 409
+
+
+SHOWN = {"expected_items": {"s100": 2, "s200": 1}, "expected_count": 3, "expected_total_cents": 367,
+         "expected_slot_id": "slot-1"}
+
+
+@pytest.mark.parametrize("body, ordered", [
+    (SHOWN, True),
+    (SHOWN | {"expected_count": 2}, False),
+    (SHOWN | {"expected_items": {"s100": 2, "s300": 1}}, False),  # swapped for one at the same price
+    (SHOWN | {"expected_items": {"s100": 1, "s200": 2}}, False),
+    (SHOWN | {"expected_total_cents": 366}, False),
+    (SHOWN | {"expected_slot_id": "slot-2"}, False),
+    ({"expected_total_cents": 366}, False),
+    ({}, True),
+    (None, True),
+])
+@pytest.mark.parametrize("slot_in_cart", [True, False])
+async def test_checkout_orders_only_what_was_shown(client, override_picnic_client, body, ordered, slot_in_cart):
+    fake = override_picnic_client
+    fake.cart = {"mts": 42, "items": [
+        {"id": "s100", "name": "Milch", "quantity": 2, "price": 109},
+        {"id": "s200", "name": "Spaghetti", "quantity": 1, "price": 149},
+    ]}
+    if slot_in_cart:
+        fake.cart["selected_slot"] = {"slot_id": "slot-1"}
+    else:  # then the page shows the one marked in the list of slots
+        fake.delivery_slots_raw = {"delivery_slots": [{"slot_id": "slot-2"}, {"slot_id": "slot-1", "selected": True}]}
+    fake.checkout_start_results = [{"order_id": "ord-1"}]
+    resp = await client.post("/api/picnic/cart/checkout", json=body)
+    if ordered:
+        assert resp.status_code == 200
+        assert fake.initiate_payment_calls == ["ord-1"]
+    else:
+        assert resp.status_code == 409
+        assert resp.json()["detail"] == {
+            "error": "Der Korb hat sich gerade geändert. Bitte noch einmal ansehen.",
+            "code": "cart_changed",
+        }
+        assert fake.checkout_start_calls == []
 
 
 @pytest.mark.parametrize("action, reasons", [

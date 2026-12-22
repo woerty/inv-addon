@@ -1,23 +1,22 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   Alert,
   Box,
   Button,
   Chip,
-  CircularProgress,
   Dialog,
   DialogContent,
   IconButton,
+  Link as MuiLink,
   Paper,
   Typography,
   useMediaQuery,
 } from "@mui/material";
 import { useTheme } from "@mui/material/styles";
+import { Link, useLocation, useSearchParams } from "react-router-dom";
 import AutoAwesomeIcon from "@mui/icons-material/AutoAwesome";
 import ChevronLeftIcon from "@mui/icons-material/ChevronLeft";
 import ChevronRightIcon from "@mui/icons-material/ChevronRight";
-import CloseIcon from "@mui/icons-material/Close";
-import MenuBookIcon from "@mui/icons-material/MenuBook";
 import ShoppingCartIcon from "@mui/icons-material/ShoppingCart";
 import {
   DndContext,
@@ -41,52 +40,85 @@ import {
   getPlan,
   updatePlanEntry,
 } from "../api/client";
+import { useConfirm } from "../components/common/ConfirmProvider";
+import ErrorState from "../components/common/ErrorState";
+import LoadingState from "../components/common/LoadingState";
+import PageBody from "../components/layout/PageBody";
+import { createKeptState } from "../hooks/keptState";
+import { useKeepSearch } from "../hooks/tabSearch";
+import { useNow, useOnReturn } from "../hooks/whileVisible";
 import { useNotification } from "../components/NotificationProvider";
 import { useRegisterRefresh } from "../components/RefreshProvider";
 import AssistantPanel, { type PlannerTurn } from "../components/planner/AssistantPanel";
+import type { Cell } from "../components/planner/CellDialog";
 import DishDialog, { type DishDialogTarget } from "../components/planner/DishDialog";
 import DishLibrary from "../components/planner/DishLibrary";
 import { AddEntryDialog, EntryDialog } from "../components/planner/EntryDialogs";
-import NeedsDialog from "../components/planner/NeedsDialog";
-import WeekGrid, { EntryCard, PersonDot, type DragData } from "../components/planner/WeekGrid";
+import { CHIP_TAP } from "../components/planner/PersonChips";
+import PersonDot from "../components/planner/PersonDot";
+import WeekGrid, { EntryCard, type DragData } from "../components/planner/WeekGrid";
 import {
   addDays,
-  errorText,
+  cellName,
   mondayOf,
   personColors,
   rangeLabel,
-  today,
+  readDay,
+  toISO,
   weekDays,
   weekNumber,
 } from "../components/planner/plannerUtils";
-import type { Dish, MealSlot, Person, PlanEntry, PlanEntryInput, PlanEntryUpdate } from "../types";
+import { errorText, formatDate, formatDayMonth } from "../utils/format";
+import type { Dish, Person, PlanEntry, PlanEntryInput, PlanEntryUpdate } from "../types";
 
-type Cell = { day: string; slot: MealSlot };
+const TARGET = { width: 44, height: 44 } as const;
+const NO_ENTRIES: PlanEntry[] = [];
+const NO_TURNS: PlannerTurn[] = [];
 
+// The conversations about the weeks (by Monday) are still there after a look
+// at another page ("Gerichte" is one on a phone) or another week.
+const keptTurns = createKeptState<Record<string, PlannerTurn[]>>({});
+/** Counts the answers of the planning conversation. */
+const keptAnswers = createKeptState(0);
+
+/** The week plan: `/essen?woche=2026-12-21`, without a week the current one,
+ *  also when the app stays open into the next. */
 const PlannerPage = () => {
   const { notify } = useNotification();
+  const confirm = useConfirm();
   const theme = useTheme();
-  // Wide enough for the grid and a column beside it.
+  // Days side by side; then also a column beside them.
+  const grid = useMediaQuery(theme.breakpoints.up("md"), { noSsr: true });
   const roomy = useMediaQuery(theme.breakpoints.up("lg"), { noSsr: true });
+  const touch = useMediaQuery("(pointer: coarse)", { noSsr: true });
 
-  const [monday, setMonday] = useState(() => mondayOf(today()));
+  const now = toISO(useNow());
+  const [params, setParams] = useSearchParams();
+  const { search } = useLocation();
+  useKeepSearch("/essen", search);
+  const thisMonday = mondayOf(now);
+  const monday = mondayOf(readDay(params.get("woche")) ?? now);
+  const isThisWeek = monday === thisMonday;
   const days = useMemo(() => weekDays(monday), [monday]);
   const start = monday;
   const end = addDays(monday, 6);
+  // Nothing to buy for days gone by: this week counts from today.
+  const needsPath = `/einkauf?von=${isThisWeek ? now : start}&bis=${end}`;
 
-  const [persons, setPersons] = useState<Person[]>([]);
+  /** null = not loaded yet (persons: nor failed to). */
+  const [persons, setPersons] = useState<Person[] | null>(null);
   const [dishes, setDishes] = useState<Dish[]>([]);
-  const [entries, setEntries] = useState<PlanEntry[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState("");
+  const [plan, setPlan] = useState<{ start: string; entries: PlanEntry[] } | null>(null);
+  const [planError, setPlanError] = useState("");
+  const [dishesError, setDishesError] = useState("");
+  const everybody = useMemo(() => persons ?? [], [persons]);
+  const known = plan?.start === start;
+  const entries = known ? plan.entries : NO_ENTRIES;
 
   /** null = the household's plan; a person id = that person's week. */
   const [personFilter, setPersonFilter] = useState<number | null>(null);
-  /** What was asked for beside the grid; on narrow screens it opens over it. */
-  const [wanted, setWanted] = useState<"dishes" | "assistant" | null>(null);
-  // With room to spare the dishes are always there to drag from; on a phone
-  // nothing covers the plan until asked.
-  const side = wanted ?? (roomy ? "dishes" : null);
+  /** The planning conversation: beside the grid, on narrow screens over it. */
+  const [assistantOpen, setAssistantOpen] = useState(false);
   const [dragging, setDragging] = useState<DragData | null>(null);
   const [copying, setCopying] = useState(false);
 
@@ -95,13 +127,12 @@ const PlannerPage = () => {
   const [dishTarget, setDishTarget] = useState<DishDialogTarget | null>(null);
   /** A dish being created from a cell's "+": planned there once it is saved. */
   const [planAfterSave, setPlanAfterSave] = useState<(Cell & { personIds: number[] }) | null>(null);
-  const [needsOpen, setNeedsOpen] = useState(false);
-  const [turns, setTurns] = useState<PlannerTurn[]>([]);
+  const turns = keptTurns.use()[monday] ?? NO_TURNS;
 
-  const colors = useMemo(() => personColors(persons), [persons]);
+  const colors = useMemo(() => personColors(everybody), [everybody]);
   const defaultPersonIds = useMemo(
-    () => (personFilter !== null ? [personFilter] : persons.map((p) => p.id)),
-    [personFilter, persons]
+    () => (personFilter !== null ? [personFilter] : everybody.map((p) => p.id)),
+    [personFilter, everybody]
   );
 
   // --- Loading ---
@@ -110,58 +141,86 @@ const PlannerPage = () => {
   const loadPlan = useCallback(async () => {
     const ticket = ++latest.current;
     try {
-      const plan = await getPlan(start, end);
-      if (ticket === latest.current) {
-        setEntries(plan);
-        setError("");
-      }
+      const loaded = await getPlan(start, end);
+      if (ticket !== latest.current) return;
+      setPlan({ start, entries: loaded });
+      setPlanError("");
     } catch (e) {
-      if (ticket === latest.current) setError(errorText(e));
-    } finally {
-      if (ticket === latest.current) setLoading(false);
+      if (ticket === latest.current) setPlanError(errorText(e, "Der Wochenplan ließ sich nicht laden."));
     }
   }, [start, end]);
 
   const loadDishes = useCallback(async () => {
     try {
       setDishes(await getDishes());
+      setDishesError("");
     } catch (e) {
-      setError(errorText(e));
+      setDishesError(errorText(e, "Die Gerichte ließen sich nicht laden."));
     }
   }, []);
 
-  const loadAll = useCallback(async () => {
-    getPersons().then(setPersons).catch(() => {});
-    await Promise.all([loadPlan(), loadDishes()]);
-  }, [loadPlan, loadDishes]);
+  const loadPersons = useCallback(async () => {
+    try {
+      setPersons(await getPersons());
+    } catch {
+      setPersons((before) => before ?? []); // the plan is worth seeing without them
+    }
+  }, []);
 
+  const loadAll = useCallback(
+    () => Promise.all([loadPersons(), loadPlan(), loadDishes()]),
+    [loadPersons, loadPlan, loadDishes]
+  );
+
+  // Also after each answer of the planning conversation: it may have put
+  // proposals into the plan, and may come when the page was left and reopened
+  // or the conversation cleared.
+  const answers = keptAnswers.use();
   useEffect(() => {
-    loadAll();
-  }, [loadAll]);
+    void loadAll();
+  }, [loadAll, answers]);
+  useOnReturn(loadAll);
   useRegisterRefresh(loadAll);
 
-  /** Run a change; on failure say why and reload, since the screen may be ahead. */
-  const attempt = async (change: () => Promise<void>) => {
+  // In the list of days today comes to the upper edge, once per opened week
+  // and only when everything above it is there.
+  const todayRef = useRef<HTMLDivElement>(null);
+  const placed = useRef<string | null>(null);
+  const ready = known && persons !== null;
+  useLayoutEffect(() => {
+    if (!ready || placed.current === monday) return;
+    placed.current = monday;
+    todayRef.current?.scrollIntoView({ block: "start" });
+  }, [ready, monday]);
+
+  /** Run a change; on failure say why and reload, since the screen may be
+   *  ahead. Answers whether it went well. */
+  const attempt = async (change: () => Promise<void>): Promise<boolean> => {
     try {
       await change();
+      return true;
     } catch (e) {
       notify(errorText(e), "error");
       await loadPlan();
+      return false;
     }
   };
 
-  const inWeek = (day: string) => day >= start && day <= end;
+  const setEntries = (update: (entries: PlanEntry[]) => PlanEntry[]) =>
+    setPlan((prev) => prev && { ...prev, entries: update(prev.entries) });
   const upsert = (entry: PlanEntry) =>
-    setEntries((prev) => {
-      const rest = prev.filter((e) => e.id !== entry.id);
-      return inWeek(entry.day) ? [...rest, entry] : rest;
+    setPlan((prev) => {
+      if (!prev) return prev;
+      const rest = prev.entries.filter((e) => e.id !== entry.id);
+      return { ...prev, entries: mondayOf(entry.day) === prev.start ? [...rest, entry] : rest };
     });
 
   // --- Changes to the plan ---
 
   const createEntry = (input: PlanEntryInput) =>
     attempt(async () => {
-      upsert(await createPlanEntry(input));
+      // Nobody given = everybody.
+      upsert(await createPlanEntry({ ...input, person_ids: input.person_ids?.length ? input.person_ids : undefined }));
     });
 
   const moveEntry = (entry: PlanEntry, cell: Cell) =>
@@ -180,16 +239,20 @@ const PlannerPage = () => {
 
   const saveEntry = (entry: PlanEntry, update: PlanEntryUpdate) =>
     attempt(async () => {
-      setOpenEntry(null);
       upsert(await updatePlanEntry(entry.id, update));
+      // Only now: when it fails, what was typed is still there.
+      setOpenEntry((now) => (now === entry ? null : now));
     });
 
-  const removeEntry = (entry: PlanEntry) =>
-    attempt(async () => {
+  const removeEntry = async (entry: PlanEntry) => {
+    const sure = await confirm({ title: `„${entry.title}“ aus dem Plan löschen?`, confirmLabel: "Löschen", danger: true });
+    if (!sure) return;
+    await attempt(async () => {
       setOpenEntry(null);
       setEntries((prev) => prev.filter((e) => e.id !== entry.id));
       await deletePlanEntry(entry.id);
     });
+  };
 
   const accept = (ids?: number[]) =>
     attempt(async () => {
@@ -204,6 +267,15 @@ const PlannerPage = () => {
       await discardProposals(start, end, ids);
       await loadPlan();
     });
+
+  const discardAll = async () => {
+    const sure = await confirm({
+      title: proposals.length === 1 ? "Den Vorschlag verwerfen?" : `Alle ${proposals.length} Vorschläge verwerfen?`,
+      confirmLabel: "Verwerfen",
+      danger: true,
+    });
+    if (sure) await discard();
+  };
 
   // --- Drag & drop ---
 
@@ -242,33 +314,24 @@ const PlannerPage = () => {
     return [...mine].sort((a, b) => a.position - b.position || a.id - b.id);
   }, [entries, personFilter]);
   const proposals = entries.filter((e) => e.proposed);
-  const isThisWeek = monday === mondayOf(today());
-  const weekLabel = `KW ${weekNumber(monday)} · ${rangeLabel(start, end)}`;
+  // The months written out don't fit a phone's line in every week.
+  const range = grid ? rangeLabel(start, end) : `${formatDayMonth(start)} – ${formatDate(end)}`;
+  const weekLabel = `KW ${weekNumber(monday)} · ${range}`;
 
-  const changeWeek = (days: number) => {
-    setMonday((m) => addDays(m, days));
-    setTurns([]); // the conversation was about the week left behind
-  };
+  // In place of the last one: "back" leads out of the plan, not through its weeks.
+  const showWeek = (next: string) => setParams(next === thisMonday ? {} : { woche: next }, { replace: true });
 
-  const sidePanel =
-    side === "assistant" ? (
-      <AssistantPanel
-        start={start}
-        end={end}
-        rangeLabel={weekLabel}
-        turns={turns}
-        onTurns={setTurns}
-        onClose={() => setWanted(null)}
-        onPlanChanged={loadPlan}
-      />
-    ) : side === "dishes" ? (
-      <DishLibrary
-        dishes={dishes}
-        draggable={roomy}
-        onEdit={(dish) => setDishTarget({ mode: "open", dishId: dish.id })}
-        onNew={() => setDishTarget({ mode: "new" })}
-      />
-    ) : null;
+  const assistantPanel = (
+    <AssistantPanel
+      start={start}
+      end={end}
+      rangeLabel={weekLabel}
+      turns={turns}
+      onTurns={(update) => keptTurns.set((all) => ({ ...all, [monday]: update(all[monday] ?? NO_TURNS) }))}
+      onAnswered={() => keptAnswers.set((n) => n + 1)}
+      onClose={() => setAssistantOpen(false)}
+    />
+  );
 
   return (
     <DndContext
@@ -278,189 +341,190 @@ const PlannerPage = () => {
       onDragEnd={onDragEnd}
       onDragCancel={() => setDragging(null)}
     >
-      <Box sx={{ p: { xs: 1.5, md: 2.5 }, display: "flex", gap: 2, alignItems: "flex-start" }}>
-        <Box sx={{ flex: 1, minWidth: 0 }}>
-          {/* Week and actions */}
-          <Box sx={{ display: "flex", alignItems: "center", gap: 1, flexWrap: "wrap", mb: 1.5 }}>
-            {/* On a phone the week gets a row of its own. */}
-            <Box sx={{ display: "flex", alignItems: "center", flex: { xs: "1 1 100%", sm: "0 0 auto" } }}>
-              <IconButton onClick={() => changeWeek(-7)} aria-label="Vorige Woche">
-                <ChevronLeftIcon />
-              </IconButton>
-              <Typography
-                variant="h6"
-                sx={{ flex: 1, minWidth: { sm: 290 }, textAlign: "center", fontSize: { xs: "1rem", sm: "1.25rem" } }}
-              >
-                {weekLabel}
-              </Typography>
-              <IconButton onClick={() => changeWeek(7)} aria-label="Nächste Woche">
-                <ChevronRightIcon />
-              </IconButton>
-            </Box>
-            {!isThisWeek && (
-              <Button
-                size="small"
-                onClick={() => {
-                  setMonday(mondayOf(today()));
-                  setTurns([]);
-                }}
-              >
-                Heute
-              </Button>
-            )}
-            {loading && <CircularProgress size={18} />}
-            <Box sx={{ flex: 1 }} />
-            {!roomy && (
-              <Button size="small" startIcon={<MenuBookIcon />} onClick={() => setWanted("dishes")}>
-                Gerichte
-              </Button>
-            )}
-            <Button
-              variant={side === "assistant" ? "contained" : "outlined"}
-              color="secondary"
-              size={roomy ? "medium" : "small"}
-              startIcon={<AutoAwesomeIcon />}
-              onClick={() => setWanted(side === "assistant" ? null : "assistant")}
-            >
-              Mit KI planen
-            </Button>
-            <Button
-              variant="outlined"
-              size={roomy ? "medium" : "small"}
-              startIcon={<ShoppingCartIcon />}
-              onClick={() => setNeedsOpen(true)}
-            >
-              Einkauf
-            </Button>
-          </Box>
-
-          {/* Whose plan */}
-          <Box sx={{ display: "flex", alignItems: "center", gap: 0.75, flexWrap: "wrap", mb: 1.5 }}>
-            <Chip
-              label="Alle"
-              color={personFilter === null ? "primary" : "default"}
-              variant={personFilter === null ? "filled" : "outlined"}
-              onClick={() => setPersonFilter(null)}
-            />
-            {persons.map((person) => (
-              <Chip
-                key={person.id}
-                icon={<PersonDot name={person.name} color={colors[person.id] ?? "#888"} />}
-                label={person.name}
-                variant={personFilter === person.id ? "filled" : "outlined"}
-                onClick={() => setPersonFilter(personFilter === person.id ? null : person.id)}
-                sx={
-                  personFilter === person.id
-                    ? { borderColor: colors[person.id], border: "1px solid" }
-                    : undefined
-                }
-              />
-            ))}
-            {persons.length === 0 && !loading && (
-              <Typography variant="body2" color="text.secondary">
-                Leg unter „Personen“ an, wer mitisst – dann lässt sich der Plan pro Person führen.
-              </Typography>
-            )}
-          </Box>
-
-          {error && (
-            <Alert severity="error" sx={{ mb: 1.5 }}>
-              {error}
-            </Alert>
-          )}
-
-          {proposals.length > 0 && (
-            <Alert
-              severity="info"
-              icon={<AutoAwesomeIcon fontSize="inherit" />}
-              sx={{ mb: 1.5, alignItems: "center", "& .MuiAlert-message": { flex: 1, py: 0.5 } }}
-            >
-              {/* Text and buttons side by side, stacked where that doesn't fit. */}
-              <Box sx={{ display: "flex", alignItems: "center", flexWrap: "wrap", columnGap: 1 }}>
-                <Box sx={{ flex: "1 1 220px" }}>
-                  {proposals.length === 1 ? "1 Vorschlag" : `${proposals.length} Vorschläge`} der KI in
-                  dieser Woche (gestrichelt).
-                </Box>
-                <Box>
-                  <Button size="small" color="success" onClick={() => accept()}>
-                    Alle übernehmen
-                  </Button>
-                  <Button size="small" color="inherit" onClick={() => discard()}>
-                    Verwerfen
-                  </Button>
-                </Box>
+      <PageBody wide>
+        <Box sx={{ display: "flex", gap: 2, alignItems: "flex-start" }}>
+          <Box sx={{ flex: 1, minWidth: 0 }}>
+            {/* Week and actions */}
+            <Box sx={{ display: "flex", alignItems: "center", gap: 1, flexWrap: "wrap", mb: 1.5 }}>
+              {/* On a phone the week gets a row of its own. */}
+              <Box sx={{ display: "flex", alignItems: "center", flex: { xs: "1 1 100%", sm: "0 0 auto" } }}>
+                <IconButton onClick={() => showWeek(addDays(monday, -7))} aria-label="Vorige Woche" sx={TARGET}>
+                  <ChevronLeftIcon />
+                </IconButton>
+                <Typography
+                  variant="h6"
+                  component="h2"
+                  sx={{ flex: 1, minWidth: { sm: 290 }, textAlign: "center", fontSize: { xs: "1rem", sm: "1.25rem" } }}
+                >
+                  {weekLabel}
+                </Typography>
+                <IconButton onClick={() => showWeek(addDays(monday, 7))} aria-label="Nächste Woche" sx={TARGET}>
+                  <ChevronRightIcon />
+                </IconButton>
               </Box>
-            </Alert>
+              {!isThisWeek && (
+                <Button onClick={() => showWeek(thisMonday)} sx={{ minHeight: 44 }}>
+                  Heute
+                </Button>
+              )}
+              <Box sx={{ flex: 1 }} />
+              <Button
+                variant={assistantOpen ? "contained" : "outlined"}
+                color="secondary"
+                startIcon={<AutoAwesomeIcon />}
+                onClick={() => setAssistantOpen((open) => !open)}
+                sx={{ minHeight: 44 }}
+              >
+                Mit KI planen
+              </Button>
+              <Button
+                variant="outlined"
+                startIcon={<ShoppingCartIcon />}
+                component={Link}
+                to={needsPath}
+                sx={{ minHeight: 44 }}
+              >
+                Einkauf
+              </Button>
+            </Box>
+
+            {/* Whose plan */}
+            <Box sx={{ display: "flex", alignItems: "center", columnGap: 1, rowGap: 1.5, flexWrap: "wrap", py: 0.75, mb: 1 }}>
+              <Chip
+                label="Alle"
+                sx={CHIP_TAP}
+                color={personFilter === null ? "primary" : "default"}
+                variant={personFilter === null ? "filled" : "outlined"}
+                onClick={() => setPersonFilter(null)}
+              />
+              {everybody.map((person) => (
+                <Chip
+                  key={person.id}
+                  icon={<PersonDot name={person.name} color={colors[person.id] ?? "text.secondary"} />}
+                  label={person.name}
+                  variant={personFilter === person.id ? "filled" : "outlined"}
+                  onClick={() => setPersonFilter(personFilter === person.id ? null : person.id)}
+                  sx={{
+                    ...CHIP_TAP,
+                    ...(personFilter === person.id && { border: "1px solid", borderColor: colors[person.id] }),
+                  }}
+                />
+              ))}
+              {persons?.length === 0 && (
+                <Typography variant="body2" color="text.secondary">
+                  Leg unter{" "}
+                  <MuiLink component={Link} to="/personen">
+                    Personen
+                  </MuiLink>{" "}
+                  an, wer mitisst – dann lässt sich der Plan pro Person führen.
+                </Typography>
+              )}
+            </Box>
+
+            {(planError || dishesError) && (
+              <Box sx={{ mb: 1.5 }}>
+                <ErrorState message={planError || dishesError} onRetry={loadAll} />
+              </Box>
+            )}
+
+            {proposals.length > 0 && (
+              <Alert
+                severity="info"
+                icon={<AutoAwesomeIcon fontSize="inherit" />}
+                sx={{ mb: 1.5, alignItems: "center", "& .MuiAlert-message": { flex: 1, py: 0 } }}
+              >
+                {/* Text and buttons side by side, stacked where that doesn't fit. */}
+                <Box sx={{ display: "flex", alignItems: "center", flexWrap: "wrap", columnGap: 1 }}>
+                  <Box sx={{ flex: "1 1 220px" }}>
+                    {proposals.length === 1 ? "1 Vorschlag" : `${proposals.length} Vorschläge`} der KI in
+                    dieser Woche (gestrichelt).
+                  </Box>
+                  <Box>
+                    <Button color="success" onClick={() => accept()} sx={{ minHeight: 44 }}>
+                      Alle übernehmen
+                    </Button>
+                    <Button color="inherit" onClick={discardAll} sx={{ minHeight: 44 }}>
+                      Verwerfen
+                    </Button>
+                  </Box>
+                </Box>
+              </Alert>
+            )}
+
+            {/* The grid keeps its shape while a week loads; the list would jump.
+                A week that failed to load must not look like an empty one. */}
+            {ready || (grid && !planError) ? (
+              <>
+                <WeekGrid
+                  days={days}
+                  entries={visible}
+                  now={now}
+                  wide={grid}
+                  todayRef={todayRef}
+                  persons={everybody}
+                  colors={colors}
+                  onOpen={setOpenEntry}
+                  onAdd={(day, slot) => setAddCell({ day, slot })}
+                  onAccept={(entry) => accept([entry.id])}
+                  onDiscard={(entry) => discard([entry.id])}
+                />
+                <Typography variant="caption" color="text.secondary" component="div" sx={{ mt: 1.5 }}>
+                  {touch ? "Zum Verschieben lange drücken, dann ziehen." : "Ziehen verschiebt, mit Strg kopiert."}
+                </Typography>
+              </>
+            ) : (
+              !planError && <LoadingState />
+            )}
+          </Box>
+
+          {/* With room to spare the dishes are always there to drag from. */}
+          {roomy && (
+            <Paper
+              variant="outlined"
+              sx={{
+                width: assistantOpen ? 370 : 270,
+                flexShrink: 0,
+                position: "sticky",
+                top: 12,
+                p: assistantOpen ? 0 : 1.5,
+                // Top bar, tabs and page padding above, a little air below.
+                height: "calc(100vh - 150px)",
+                minHeight: 320,
+                display: "flex",
+                flexDirection: "column",
+                overflow: "hidden",
+              }}
+            >
+              {assistantOpen ? (
+                assistantPanel
+              ) : (
+                <DishLibrary
+                  dishes={dishes}
+                  onOpen={(dish) => setDishTarget({ mode: "open", dishId: dish.id })}
+                  onNew={() => setDishTarget({ mode: "new" })}
+                />
+              )}
+            </Paper>
           )}
-
-          <WeekGrid
-            days={days}
-            entries={visible}
-            persons={persons}
-            colors={colors}
-            onOpen={setOpenEntry}
-            onAdd={(day, slot) => setAddCell({ day, slot })}
-            onAccept={(entry) => accept([entry.id])}
-            onDiscard={(entry) => discard([entry.id])}
-          />
-
-          <Typography variant="caption" color="text.secondary" component="div" sx={{ mt: 1.5 }}>
-            Ziehen verschiebt, mit gedrückter Strg-Taste kopiert. Klick öffnet den Eintrag, das Plus
-            in einer Zelle fügt hinzu. Auf dem Handy lange drücken, dann ziehen.
-          </Typography>
         </Box>
+      </PageBody>
 
-        {roomy && sidePanel && (
-          <Paper
-            variant="outlined"
-            sx={{
-              width: side === "assistant" ? 370 : 270,
-              flexShrink: 0,
-              position: "sticky",
-              top: 12,
-              p: side === "assistant" ? 0 : 1.5,
-              // App bar and page padding above, a little air below.
-              height: "calc(100vh - 104px)",
-              minHeight: 320,
-              display: "flex",
-              flexDirection: "column",
-              overflow: "hidden",
-            }}
-          >
-            {sidePanel}
-          </Paper>
-        )}
-      </Box>
-
-      {/* On narrow screens the side panel opens over the plan. */}
-      <Dialog open={!roomy && side !== null} onClose={() => setWanted(null)} fullScreen>
-        {side === "dishes" && (
-          <IconButton
-            onClick={() => setWanted(null)}
-            aria-label="Schließen"
-            sx={{ position: "absolute", right: 8, top: 8, zIndex: 1 }}
-          >
-            <CloseIcon />
-          </IconButton>
-        )}
-        <DialogContent
-          sx={{ p: side === "assistant" ? 0 : 2, pt: side === "dishes" ? 6 : 0, display: "flex", flexDirection: "column" }}
-        >
-          {!roomy && sidePanel}
-        </DialogContent>
+      {/* On narrow screens the conversation opens over the plan. */}
+      <Dialog open={!roomy && assistantOpen} onClose={() => setAssistantOpen(false)} fullScreen>
+        <DialogContent sx={{ p: 0, display: "flex", flexDirection: "column" }}>{!roomy && assistantPanel}</DialogContent>
       </Dialog>
 
       <DragOverlay dropAnimation={null}>
         {dragging?.kind === "entry" && (
-          <EntryCard entry={dragging.entry} persons={persons} colors={colors} floating />
+          <EntryCard entry={dragging.entry} persons={everybody} colors={colors} wide={!grid} floating />
         )}
         {dragging?.kind === "dish" && (
           <Box
             sx={{
               p: "6px 10px",
               borderRadius: 1.5,
-              bgcolor: "#333",
-              boxShadow: "0 6px 20px rgba(0,0,0,0.6)",
+              bgcolor: "background.tileHover",
+              boxShadow: 8,
               fontWeight: 600,
               fontSize: "0.875rem",
               cursor: "grabbing",
@@ -474,13 +538,12 @@ const PlannerPage = () => {
       <AddEntryDialog
         cell={addCell}
         dishes={dishes}
-        persons={persons}
+        persons={everybody}
         colors={colors}
         defaultPersonIds={defaultPersonIds}
         onClose={() => setAddCell(null)}
-        onCreate={(input) => {
-          setAddCell(null);
-          createEntry(input);
+        onCreate={async (input) => {
+          if (await createEntry(input)) setAddCell((now) => (now === addCell ? null : now));
         }}
         onNewDish={(name) => {
           if (addCell) setPlanAfterSave({ ...addCell, personIds: defaultPersonIds });
@@ -491,14 +554,15 @@ const PlannerPage = () => {
 
       <EntryDialog
         entry={openEntry}
-        persons={persons}
+        persons={everybody}
         colors={colors}
         onClose={() => setOpenEntry(null)}
         onSave={saveEntry}
         onDelete={removeEntry}
-        onDuplicate={(entry, day) => {
-          setOpenEntry(null);
-          copyEntry(entry, { day, slot: entry.slot });
+        onCopy={async (entry, cell) => {
+          const done = await copyEntry(entry, cell);
+          if (done) notify(`Kopiert: ${cellName(cell.day, cell.slot)}`, "success");
+          return done;
         }}
         onAccept={(entry) => accept([entry.id])}
         onOpenDish={(dishId) => setDishTarget({ mode: "open", dishId })}
@@ -525,14 +589,6 @@ const PlannerPage = () => {
           loadDishes();
           loadPlan();
         }}
-      />
-
-      <NeedsDialog
-        open={needsOpen}
-        // Nothing to buy for days gone by: this week counts from today.
-        start={isThisWeek && today() > start ? today() : start}
-        end={end}
-        onClose={() => setNeedsOpen(false)}
       />
     </DndContext>
   );

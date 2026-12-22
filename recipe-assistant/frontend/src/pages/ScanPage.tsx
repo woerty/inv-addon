@@ -12,11 +12,15 @@ import {
   TextField,
   Typography,
 } from "@mui/material";
+import { alpha } from "@mui/material/styles";
 import { useZxing } from "react-zxing";
+import { mayFillCart } from "../hooks/usePicnicCart";
 import { useScanner, useCameraSwitch } from "../hooks/useScanner";
+import PageBody from "../components/layout/PageBody";
 import { useNotification } from "../components/NotificationProvider";
 import { addItemByBarcode, removeItemByBarcode, getStorageLocations, createStorageLocation } from "../api/client";
 import type { StorageLocation } from "../types";
+import { errorText } from "../utils/format";
 import CameraswitchIcon from "@mui/icons-material/Cameraswitch";
 import { IconButton } from "@mui/material";
 
@@ -24,6 +28,7 @@ const ScanPage = () => {
   const { notify } = useNotification();
   const [mode, setMode] = useState<"add" | "remove">("add");
   const [manualBarcode, setManualBarcode] = useState("");
+  const [sending, setSending] = useState(false);
   const [locations, setLocations] = useState<StorageLocation[]>([]);
   const [selectedLocation, setSelectedLocation] = useState("");
   const [newLocation, setNewLocation] = useState("");
@@ -33,7 +38,8 @@ const ScanPage = () => {
     getStorageLocations().then(setLocations).catch(() => {});
   }, []);
 
-  const processBarcode = async (barcode: string) => {
+  /** Answers whether it went well. */
+  const processBarcode = async (barcode: string): Promise<boolean> => {
     try {
       if (mode === "add") {
         const location = newLocation.trim() || selectedLocation;
@@ -46,11 +52,13 @@ const ScanPage = () => {
         const result = await addItemByBarcode(barcode, location, expirationDate || undefined);
         notify(result.message, "success");
       } else {
-        const result = await removeItemByBarcode(barcode);
+        const result = await mayFillCart(removeItemByBarcode(barcode));
         notify(result.message, "success");
       }
+      return true;
     } catch (e) {
-      notify(e instanceof Error ? e.message : "Fehler", "error");
+      notify(errorText(e), "error");
+      return false;
     }
   };
 
@@ -61,19 +69,19 @@ const ScanPage = () => {
     constraints: { video: { facingMode } },
   });
 
-  const handleManualSubmit = (e: React.FormEvent) => {
+  const handleManualSubmit = async (e: React.SyntheticEvent) => {
     e.preventDefault();
-    if (!manualBarcode.trim()) return;
-    processBarcode(manualBarcode.trim());
-    setManualBarcode("");
+    if (sending || !manualBarcode.trim()) return;
+    setSending(true);
+    if (await processBarcode(manualBarcode.trim())) {
+      // Unless the next one is being typed already.
+      setManualBarcode((now) => (now === manualBarcode ? "" : now));
+    }
+    setSending(false);
   };
 
   return (
-    <Paper variant="outlined" sx={{ p: 3, m: { xs: 1, md: 2 }, borderRadius: 3 }}>
-      <Typography variant="h4" gutterBottom>
-        Barcode Scanner
-      </Typography>
-
+    <PageBody>
       <FormControl component="fieldset" sx={{ mb: 2 }}>
         <FormLabel>Modus</FormLabel>
         <RadioGroup row value={mode} onChange={(e) => setMode(e.target.value as "add" | "remove")}>
@@ -85,14 +93,15 @@ const ScanPage = () => {
       <Paper variant="outlined" sx={{ position: "relative", overflow: "hidden", borderRadius: 2, mb: 1 }}>
         <video ref={ref} style={{ width: "100%", maxHeight: 300, display: "block" }} />
         <IconButton
+          aria-label="Kamera wechseln"
           onClick={toggleCamera}
           sx={{
             position: "absolute",
             top: 8,
             right: 8,
-            bgcolor: "rgba(0,0,0,0.5)",
-            color: "white",
-            "&:hover": { bgcolor: "rgba(0,0,0,0.7)" },
+            bgcolor: (theme) => alpha(theme.palette.common.black, 0.5),
+            color: "common.white",
+            "&:hover": { bgcolor: (theme) => alpha(theme.palette.common.black, 0.7) },
           }}
         >
           <CameraswitchIcon />
@@ -105,7 +114,7 @@ const ScanPage = () => {
             mt: 1,
             mb: 1,
             p: 1.5,
-            bgcolor: "rgba(67, 160, 71, 0.18)",
+            bgcolor: (theme) => alpha(theme.palette.success.main, 0.18),
             textAlign: "center",
           }}
         >
@@ -166,6 +175,7 @@ const ScanPage = () => {
         <Button
           type="submit"
           variant="contained"
+          disabled={sending}
           color={mode === "add" ? "primary" : "secondary"}
           fullWidth
           sx={{ mt: 1 }}
@@ -173,7 +183,7 @@ const ScanPage = () => {
           {mode === "add" ? "Hinzufügen" : "Entfernen"}
         </Button>
       </form>
-    </Paper>
+    </PageBody>
   );
 };
 

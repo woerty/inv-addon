@@ -1,85 +1,87 @@
 import { useEffect, useState } from "react";
 import {
-  Box, Button, Chip, CircularProgress, Dialog, DialogContent, DialogTitle,
-  IconButton, Stack, Typography,
+  Box, Button, Chip, Dialog, DialogContent, DialogTitle, IconButton, Stack, Typography,
 } from "@mui/material";
-import AddIcon from "@mui/icons-material/Add";
-import RemoveIcon from "@mui/icons-material/Remove";
 import CloseIcon from "@mui/icons-material/Close";
 import RepeatIcon from "@mui/icons-material/Repeat";
 import { usePicnicProduct } from "../../../hooks/usePicnicProduct";
-import { formatPrice } from "../../../utils/format";
-import { PICNIC_IMG_BG } from "../../../utils/picnic";
+import type { PicnicSearchResult } from "../../../types";
+import { errorText, formatPrice, formatUnitPrice, isUndeliverable } from "../../../utils/format";
+import EmptyState from "../../common/EmptyState";
+import ErrorState from "../../common/ErrorState";
+import LoadingState from "../../common/LoadingState";
+import PicnicImage from "../../common/PicnicImage";
+import QuantityStepper from "../../common/QuantityStepper";
+import { useNotification } from "../../NotificationProvider";
+import QuantityChips from "../QuantityChips";
 
 interface ProductDetailModalProps {
   picnicId: string | null;
+  /** Another one: the product is read again (it has a rule now). */
+  version: number;
+  /** How many of it are in the cart; undefined while the cart is not known. */
+  inCart: number | undefined;
   onClose: () => void;
   onCartAdd: (picnicId: string, count: number) => Promise<void>;
   onCartRemove: (picnicId: string, count: number) => Promise<void>;
-  onSubscribe: (picnicId: string, name: string) => void;
+  onSubscribe: (product: PicnicSearchResult) => void;
 }
 
-const imgUrl = (imageId: string | null) =>
-  imageId
-    ? `https://storefront-prod.de.picnicinternational.com/static/images/${imageId}/large.png`
-    : undefined;
-
 export default function ProductDetailModal({
-  picnicId, onClose, onCartAdd, onCartRemove, onSubscribe,
+  picnicId, version, inCart: known, onClose, onCartAdd, onCartRemove, onSubscribe,
 }: ProductDetailModalProps) {
-  const { product, loading, load, clear } = usePicnicProduct();
+  const { notify } = useNotification();
+  const { product, loading, error, load } = usePicnicProduct();
   const [addQty, setAddQty] = useState(1);
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
-    if (picnicId) { load(picnicId); setAddQty(1); } else { clear(); }
-  }, [picnicId, load, clear]);
+    if (picnicId) { load(picnicId); setAddQty(1); }
+  }, [picnicId, version, load]);
 
-  const handleAdd = async () => {
+  const inCart = known ?? product?.in_cart ?? 0;
+
+  const changeCart = async (change: typeof onCartAdd, count: number) => {
     if (!product) return;
     setBusy(true);
-    try { await onCartAdd(product.picnic_id, addQty); load(product.picnic_id); }
-    finally { setBusy(false); }
-  };
-
-  const handleRemove = async () => {
-    if (!product) return;
-    setBusy(true);
-    try { await onCartRemove(product.picnic_id, 1); load(product.picnic_id); }
-    finally { setBusy(false); }
-  };
-
-  const handleAddOne = async () => {
-    if (!product) return;
-    setBusy(true);
-    try { await onCartAdd(product.picnic_id, 1); load(product.picnic_id); }
-    finally { setBusy(false); }
+    try {
+      await change(product.picnic_id, count);
+    } catch (e) {
+      notify(errorText(e, "Der Warenkorb ließ sich nicht ändern."), "error");
+    } finally {
+      setBusy(false);
+    }
   };
 
   return (
     <Dialog open={!!picnicId} onClose={onClose} maxWidth="sm" fullWidth>
       <DialogTitle sx={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
         {product?.name ?? "Produkt"}
-        <IconButton onClick={onClose} size="small"><CloseIcon /></IconButton>
+        <IconButton onClick={onClose} aria-label="Schließen" sx={{ width: 44, height: 44, mr: -1 }}><CloseIcon /></IconButton>
       </DialogTitle>
       <DialogContent>
         {loading ? (
-          <Box display="flex" justifyContent="center" py={4}><CircularProgress /></Box>
+          <LoadingState />
+        ) : error ? (
+          <ErrorState message={error} onRetry={() => picnicId && load(picnicId)} />
         ) : product ? (
           <Stack spacing={2}>
-            {product.image_id && (
-              <Box display="flex" justifyContent="center" sx={{ bgcolor: PICNIC_IMG_BG, borderRadius: 1, p: 2 }}>
-                <img src={imgUrl(product.image_id)} alt={product.name} style={{ maxHeight: 200, objectFit: "contain" }} />
-              </Box>
-            )}
-            <Stack direction="row" spacing={1} alignItems="center">
+            {product.image_id && <PicnicImage imageId={product.image_id} size="large" />}
+            <Stack direction="row" spacing={1} alignItems="baseline">
+              {isUndeliverable(product.price_cents) ? (
+                <Typography color="warning.main">Für dieses Lieferfenster nicht lieferbar</Typography>
+              ) : (
+                product.price_cents != null && <Typography variant="h6">{formatPrice(product.price_cents)}</Typography>
+              )}
               {product.unit_quantity && <Typography variant="body2" color="text.secondary">{product.unit_quantity}</Typography>}
-              {product.price_cents != null && <Typography variant="h6">{formatPrice(product.price_cents)}</Typography>}
             </Stack>
-            <Stack direction="row" spacing={1} flexWrap="wrap">
-              {product.in_cart > 0 && <Chip label={`${product.in_cart} im Warenkorb`} color="primary" />}
-              {product.on_order > 0 && <Chip label={`${product.on_order} in Bestellung`} color="warning" />}
-              {product.inventory_quantity > 0 && <Chip label={`${product.inventory_quantity} im Inventar`} color="success" />}
+            <Stack direction="row" spacing={1} useFlexGap sx={{ flexWrap: "wrap", "&:empty": { display: "none" } }}>
+              <QuantityChips
+                size="medium"
+                inCart={inCart}
+                onOrder={product.on_order}
+                inInventory={product.inventory_quantity}
+              />
             </Stack>
             {product.description && <Typography variant="body2" color="text.secondary">{product.description}</Typography>}
             {product.bundles.length > 1 && (
@@ -89,8 +91,8 @@ export default function ProductDetailModal({
                   {product.bundles.map((b) => (
                     <Stack key={b.picnic_id} direction="row" alignItems="center" spacing={1}>
                       <Typography variant="body2" sx={{ minWidth: 28, fontWeight: 600 }}>{b.quantity}×</Typography>
-                      <Typography variant="body2" color="text.secondary">{formatPrice(b.unit_price_cents)}/St.</Typography>
-                      {b.total_price_cents != null && (
+                      <Typography variant="body2" color="text.secondary">{formatUnitPrice(b.unit_price_cents)}/St.</Typography>
+                      {b.total_price_cents != null && !isUndeliverable(b.unit_price_cents) && (
                         <Typography variant="body2">· {formatPrice(b.total_price_cents)}</Typography>
                       )}
                       {b.savings_text && (
@@ -101,28 +103,42 @@ export default function ProductDetailModal({
                 </Stack>
               </Box>
             )}
-            {product.in_cart > 0 ? (
-              <Stack direction="row" alignItems="center" spacing={1} justifyContent="center">
-                <IconButton onClick={handleRemove} disabled={busy} color="primary"><RemoveIcon /></IconButton>
-                <Typography variant="h6" sx={{ minWidth: 40, textAlign: "center" }}>{product.in_cart}</Typography>
-                <IconButton onClick={handleAddOne} disabled={busy} color="primary"><AddIcon /></IconButton>
-              </Stack>
-            ) : (
-              <Stack direction="row" alignItems="center" spacing={1}>
-                <IconButton onClick={() => setAddQty(q => Math.max(1, q - 1))} disabled={addQty <= 1} size="small"><RemoveIcon /></IconButton>
-                <Typography sx={{ minWidth: 30, textAlign: "center" }}>{addQty}</Typography>
-                <IconButton onClick={() => setAddQty(q => q + 1)} size="small"><AddIcon /></IconButton>
-                <Button variant="contained" onClick={handleAdd} disabled={busy} sx={{ flex: 1 }}>In den Warenkorb</Button>
-              </Stack>
-            )}
+            {/* The same row before and after the first one: nothing jumps. */}
+            <Box sx={{ display: "flex", alignItems: "center", gap: 1.5, minHeight: 48 }}>
+              {inCart > 0 ? (
+                <>
+                  <Typography sx={{ flex: 1 }}>Im Warenkorb</Typography>
+                  <QuantityStepper
+                    size="medium"
+                    value={inCart}
+                    disabled={busy}
+                    onChange={(next) => changeCart(next > inCart ? onCartAdd : onCartRemove, 1)}
+                  />
+                </>
+              ) : (
+                <>
+                  <QuantityStepper size="medium" value={addQty} onChange={setAddQty} min={1} disabled={busy} />
+                  <Button
+                    variant="contained"
+                    onClick={() => changeCart(onCartAdd, addQty)}
+                    disabled={busy}
+                    sx={{ flex: 1, minHeight: 48 }}
+                  >
+                    In den Warenkorb
+                  </Button>
+                </>
+              )}
+            </Box>
             {product.is_subscribed ? (
-              <Chip icon={<RepeatIcon />} label="Abonniert" color="success" />
+              <Chip icon={<RepeatIcon />} label="Nachkauf-Regel eingerichtet" color="success" />
             ) : (
-              <Button variant="outlined" startIcon={<RepeatIcon />} onClick={() => onSubscribe(product.picnic_id, product.name)}>Abonnieren</Button>
+              <Button variant="outlined" startIcon={<RepeatIcon />} onClick={() => onSubscribe(product)} sx={{ minHeight: 44 }}>
+                Nachkauf einrichten
+              </Button>
             )}
           </Stack>
         ) : (
-          <Typography color="text.secondary">Produkt nicht gefunden</Typography>
+          <EmptyState title="Produkt nicht gefunden" />
         )}
       </DialogContent>
     </Dialog>

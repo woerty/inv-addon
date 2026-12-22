@@ -1,5 +1,6 @@
 """Meal planner: what the plan needs bought, and putting it into the cart."""
 
+import asyncio
 from datetime import datetime, timedelta
 
 import pytest
@@ -291,6 +292,80 @@ async def test_cart_is_read_once_a_minute(client: AsyncClient, picnic):
     # Adding through the planner drops the cache.
     await client.post("/api/planner/needs/to-cart", json={"items": [{"picnic_id": "s200", "count": 1}]})
     assert (await _needs(client))["items"][0]["in_cart"] == 6
+
+
+async def test_fresh_need_asks_picnic_again(client: AsyncClient, picnic):
+    """Before the page puts the need into the cart it must know the cart as it is
+    now: a restock after a scan or the Picnic app may have changed it."""
+    dish = await _dish(client, "Bolognese", [SPAGHETTI])
+    await _plan(client, dish)
+    assert (await _needs(client))["items"][0]["missing"] == 1
+
+    generation = plan_ops.cart_generation()
+    picnic.cart_items = {"s200": 1}
+    (item,) = (await _needs(client, fresh=True))["items"]
+    assert (item["in_cart"], item["missing"]) == (1, 0)
+    assert (await _needs(client))["items"][0]["in_cart"] == 1  # and that is what is remembered
+    assert plan_ops.cart_generation() == generation  # looking changes nothing for anybody else
+
+
+CART_CHANGES = [
+    ("add_product", "/api/picnic/cart/add", {"picnic_id": "s200", "count": 1}),
+    ("remove_product", "/api/picnic/cart/remove", {"picnic_id": "s200", "count": 1}),
+    ("clear_cart", "/api/picnic/cart/clear", None),
+    ("checkout_start", "/api/picnic/cart/checkout", None),
+]
+
+
+@pytest.mark.parametrize("method, path, body", CART_CHANGES)
+@pytest.mark.parametrize("fails", [False, True])
+async def test_need_counts_the_cart_as_it_is_after_a_change(
+    client: AsyncClient, picnic, method, path, body, fails
+):
+    dish = await _dish(client, "Bolognese", [SPAGHETTI])
+    await _plan(client, dish)
+    picnic.cart_items = {"s200": 1}
+    assert (await _needs(client))["items"][0]["in_cart"] == 1
+    during: list[asyncio.Task] = []
+
+    async def change(*args, **kwargs):
+        # Somebody opens the need while Picnic is still at it, then the cart changes.
+        during.append(asyncio.create_task(_needs(client)))
+        await asyncio.sleep(0.05)
+        picnic.cart_items = {"s200": 4}
+        if fails:
+            raise PicnicAPIError("TIMEOUT", "keine Antwort")
+        return {"order_id": "ord-1"}
+
+    setattr(picnic, method, change)
+    picnic.cart_items = {"s200": 2}  # another phone, a moment ago
+    r = await client.post(path, json=body)
+    assert (r.status_code == 200) is not fails, r.text
+    # It is not told the cart from before, but waits for its turn at Picnic.
+    assert [(await needs)["items"][0]["in_cart"] for needs in during] == [4]
+    assert (await _needs(client))["items"][0]["in_cart"] == 4
+
+
+async def test_need_read_across_a_change_is_not_kept(client: AsyncClient, picnic):
+    """The cart was read before the change, the answer came after it."""
+    dish = await _dish(client, "Bolognese", [SPAGHETTI])
+    await _plan(client, dish)
+    picnic.cart_items = {"s200": 1}
+    read, adds = picnic.get_cart, []
+
+    async def get_cart():
+        cart = await read()
+        picnic.get_cart = read
+        # Its turn comes between the cart and the open orders.
+        adds.append(asyncio.create_task(
+            client.post("/api/picnic/cart/add", json={"picnic_id": "s200", "count": 1})))
+        await asyncio.sleep(0.05)
+        return cart
+
+    picnic.get_cart = get_cart
+    assert (await _needs(client))["items"][0]["in_cart"] == 1
+    assert [(await add).status_code for add in adds] == [200]
+    assert (await _needs(client))["items"][0]["in_cart"] == 2
 
 
 async def test_to_cart_adds_and_reports_what_picnic_refused(client: AsyncClient, picnic):

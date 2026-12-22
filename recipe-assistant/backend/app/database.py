@@ -24,6 +24,11 @@ async def get_db() -> AsyncGenerator[AsyncSession, None]:
         yield session
 
 
+def get_session_factory() -> async_sessionmaker[AsyncSession]:
+    """For work that outlives its request (FastAPI dependency, so that tests can swap it)."""
+    return async_session
+
+
 def is_deadlock(exc: DBAPIError) -> bool:
     """Whether Postgres broke this transaction off because it and another one
     waited for each other. Nothing of it is stored: it can start over."""

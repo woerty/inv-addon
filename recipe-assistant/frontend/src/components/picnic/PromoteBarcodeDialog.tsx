@@ -1,6 +1,5 @@
 import { useState } from "react";
 import {
-  Alert,
   Box,
   Button,
   Dialog,
@@ -10,6 +9,8 @@ import {
   TextField,
 } from "@mui/material";
 import type { TrackedProduct } from "../../types";
+import { errorText } from "../../utils/format";
+import ErrorState from "../common/ErrorState";
 
 type Props = {
   tracked: TrackedProduct | null;
@@ -34,7 +35,7 @@ const PromoteBarcodeDialog = ({ tracked, onClose, onPromote }: Props) => {
       onClose();
       setBarcode("");
     } catch (e) {
-      setError(e instanceof Error ? e.message : "Fehler");
+      setError(errorText(e));
     } finally {
       setSubmitting(false);
     }
@@ -63,12 +64,12 @@ const PromoteBarcodeDialog = ({ tracked, onClose, onPromote }: Props) => {
             error={isSynth}
             helperText={isSynth ? "Bitte einen echten Barcode eingeben" : undefined}
           />
-          {error && <Alert severity="error">{error}</Alert>}
+          {error && <ErrorState message={error} />}
         </Box>
       </DialogContent>
       <DialogActions>
-        <Button onClick={handleClose}>Abbrechen</Button>
-        <Button variant="contained" disabled={!canSubmit} onClick={handleSubmit}>
+        <Button onClick={handleClose} sx={{ minHeight: 44 }}>Abbrechen</Button>
+        <Button variant="contained" sx={{ minHeight: 44 }} disabled={!canSubmit} onClick={handleSubmit}>
           Barcode zuweisen
         </Button>
       </DialogActions>
