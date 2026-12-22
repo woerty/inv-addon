@@ -1,10 +1,11 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Alert,
   Box,
   Button,
   Checkbox,
   CircularProgress,
+  ClickAwayListener,
   Dialog,
   DialogActions,
   DialogContent,
@@ -19,9 +20,11 @@ import {
 } from "@mui/material";
 import { useTheme } from "@mui/material/styles";
 import AddIcon from "@mui/icons-material/Add";
+import AutoFixHighIcon from "@mui/icons-material/AutoFixHigh";
 import RemoveIcon from "@mui/icons-material/Remove";
 import ShoppingCartIcon from "@mui/icons-material/ShoppingCart";
-import { getNeeds, linkIngredient, needsToCart } from "../../api/client";
+import { getNeeds, linkIngredient, needsToCart, RequestError, runGroomer } from "../../api/client";
+import { useGroomerReady, waitForGroomer } from "../../hooks/useGroomer";
 import type { NeedItem, NeedUse, NeedsResponse, StockHint, UnlinkedNeed } from "../../types";
 import { PICNIC_IMG_BG } from "../../utils/picnic";
 import { formatPrice } from "../../utils/format";
@@ -34,6 +37,64 @@ const usesText = (uses: NeedUse[]) =>
 
 const hintText = (hints: StockHint[]) =>
   hints.map((h) => `${h.name} ×${h.quantity}`).join(", ");
+
+/** What a list for the cart was counted from: with another state it is out of date. */
+const stateOf = (needs: NeedsResponse) =>
+  JSON.stringify([
+    needs.picnic_live,
+    needs.items.map((i) => [i.picnic_id, i.missing, i.in_cart, i.stock, i.incoming]).sort(),
+  ]);
+
+/** Packs to put into the cart by the new list, after a person went over the old one. */
+const adjusted = (item: NeedItem, before: NeedItem | undefined, count: number | undefined) => {
+  if (!before || count === undefined || count === before.missing) return item.missing;
+  return count > before.missing ? Math.max(count, item.missing) : Math.min(count, item.missing);
+};
+
+/** The groomer linked an ingredient of this row and asks to check it. A tap
+ *  (or click) keeps the hint open until the next tap elsewhere: on phones the
+ *  hover a tooltip waits for ends right after the tap. */
+const UnsureMark = () => {
+  const [hovered, setHovered] = useState(false);
+  const [pinned, setPinned] = useState(false);
+  return (
+    <ClickAwayListener onClickAway={() => setPinned(false)}>
+      <Tooltip
+        title="Automatisch zugeordnet, bitte prüfen"
+        open={hovered || pinned}
+        onOpen={() => setHovered(true)}
+        onClose={() => setHovered(false)}
+        disableTouchListener
+      >
+        <Box
+          component="span"
+          role="button"
+          tabIndex={0}
+          aria-label="Automatisch zugeordnet, bitte prüfen"
+          onClick={() => setPinned((p) => !p)}
+          sx={{
+            display: "inline-flex",
+            alignItems: "center",
+            justifyContent: "center",
+            width: 16,
+            height: 16,
+            ml: 0.75,
+            borderRadius: "50%",
+            bgcolor: "warning.main",
+            color: "warning.contrastText",
+            fontSize: "0.7rem",
+            fontWeight: 700,
+            lineHeight: 1,
+            verticalAlign: "text-bottom",
+            cursor: "help",
+          }}
+        >
+          ?
+        </Box>
+      </Tooltip>
+    </ClickAwayListener>
+  );
+};
 
 const Count = ({ label, value }: { label: string; value: number }) => (
   <Box sx={{ textAlign: "center", width: 52, opacity: value ? 1 : 0.4 }}>
@@ -85,6 +146,7 @@ const ItemRow = ({
       <Box sx={{ flex: 1, minWidth: 0 }}>
         <Typography variant="body2" sx={{ fontWeight: 600 }}>
           {item.name}
+          {item.unsure && <UnsureMark />}
           <Typography component="span" variant="caption" color="text.secondary" sx={{ ml: 0.75 }}>
             {[item.unit_quantity, formatPrice(item.price_cents)].filter(Boolean).join(" · ")}
           </Typography>
@@ -92,6 +154,12 @@ const ItemRow = ({
         <Typography variant="caption" color="text.secondary" component="div">
           {fmtPacks(item.packs)} Pck. für {usesText(item.uses)}
         </Typography>
+        {/* Already part of "Vorrat": says where the number comes from. */}
+        {item.equivalent_stock.length > 0 && (
+          <Typography variant="caption" color="text.secondary" component="div">
+            zählt mit: {hintText(item.equivalent_stock)}
+          </Typography>
+        )}
         {item.similar_stock.length > 0 && (
           <Typography variant="caption" color="warning.main" component="div">
             Ähnliches im Vorrat: {hintText(item.similar_stock)}
@@ -142,6 +210,13 @@ const NeedsDialog = ({
   const [error, setError] = useState("");
   const [sending, setSending] = useState(false);
   const [linking, setLinking] = useState<UnlinkedNeed | null>(null);
+  const [assigning, setAssigning] = useState(false);
+  const groomerReady = useGroomerReady(open);
+  // Waiting for a groomer run ends when the dialog closes.
+  const openRef = useRef(open);
+  useEffect(() => {
+    openRef.current = open;
+  }, [open]);
 
   useEffect(() => {
     if (open) {
@@ -150,21 +225,49 @@ const NeedsDialog = ({
     }
   }, [open, initialStart, initialEnd]);
 
-  const load = useCallback(async () => {
-    if (!start || !end || end < start) return;
+  // Only the newest request may fill the dialog: the range can change while
+  // one is on its way, and the cart is filled from what the dialog shows.
+  const loadSeq = useRef(0);
+  const shown = useRef<NeedsResponse | null>(null);
+  const validRange = !!start && !!end && end >= start;
+  /** Count again; the answer now shown, or null when there is no new one.
+   *  Selects exactly what is missing, or keeps to what a person changed. */
+  const load = useCallback(async (keepChanges = false): Promise<NeedsResponse | null> => {
+    const seq = ++loadSeq.current;
+    if (!validRange) {
+      setLoading(false);
+      return null;
+    }
     setLoading(true);
     setError("");
     try {
       const loaded = await getNeeds(start, end, includeProposed);
+      if (seq !== loadSeq.current) return null;
+      const before = keepChanges ? shown.current?.items : undefined;
+      shown.current = loaded;
       setNeeds(loaded);
-      // Preselect exactly what is missing; the household adjusts from there.
-      setCounts(Object.fromEntries(loaded.items.map((i) => [i.picnic_id, i.missing])));
+      setCounts((counts) =>
+        Object.fromEntries(
+          loaded.items.map((i) => [
+            i.picnic_id,
+            adjusted(i, before?.find((b) => b.picnic_id === i.picnic_id), counts[i.picnic_id]),
+          ])
+        )
+      );
+      return loaded;
     } catch (e) {
-      setError(errorText(e));
+      if (seq === loadSeq.current) setError(errorText(e));
+      return null;
     } finally {
-      setLoading(false);
+      if (seq === loadSeq.current) setLoading(false);
     }
-  }, [start, end, includeProposed]);
+  }, [start, end, validRange, includeProposed]);
+  // What waited for an answer (a groomer run, the cart, a link) counts the
+  // range shown by then, not the one it started with.
+  const loadRef = useRef(load);
+  useEffect(() => {
+    loadRef.current = load;
+  }, [load]);
 
   useEffect(() => {
     if (open) load();
@@ -177,12 +280,53 @@ const NeedsDialog = ({
         .filter(({ count }) => count > 0),
     [needs, counts]
   );
+  // The list on screen belongs to the range in the fields.
+  const upToDate = !loading && !error && validRange && needs?.start === start && needs.end === end;
   const total = chosen.reduce((sum, { item, count }) => sum + (item.price_cents ?? 0) * count, 0);
   const packs = chosen.reduce((sum, { count }) => sum + count, 0);
 
+  /** Let the groomer link the ingredients now, then count again. Already
+   *  running: wait for that run; switched off: only the server's sentence. */
+  const assignNow = async () => {
+    setAssigning(true);
+    try {
+      const answer = await runGroomer();
+      if (!answer.started && answer.message) notify(answer.message, "info");
+      const status = await waitForGroomer(() => !openRef.current);
+      if (status === null) return; // closed meanwhile
+      const run = status.last_run;
+      const problem = run?.error ?? run?.tasks.ingredients?.error;
+      if (problem) notify(problem, "warning");
+      const counted = await loadRef.current();
+      if (!problem && counted?.unlinked.some((row) => row.auto_pending)) {
+        notify(
+          run?.picnic_waiting
+            ? "Picnic wird geschont: Die übrigen Zutaten folgen von selbst."
+            : "Noch sind nicht alle Zutaten zugeordnet. Der Rest folgt bei einem späteren Durchgang der Pflege.",
+          "info"
+        );
+      }
+    } catch (e) {
+      notify(errorText(e), "error");
+    } finally {
+      setAssigning(false);
+    }
+  };
+
   const toCart = async () => {
+    if (!needs) return;
     setSending(true);
     try {
+      // The list may have been open for a while, and the household is more than one person.
+      const now = await loadRef.current(true);
+      if (!now) return; // the dialog says why
+      if (stateOf(now) !== stateOf(needs)) {
+        notify(
+          "Es hat sich etwas geändert, deshalb wurde nichts in den Korb gelegt. Bitte die Liste noch einmal ansehen.",
+          "info"
+        );
+        return;
+      }
       const result = await needsToCart(
         chosen.map(({ item, count }) => ({ picnic_id: item.picnic_id, count }))
       );
@@ -194,10 +338,12 @@ const NeedsDialog = ({
       } else {
         notify(`${result.added.length} Artikel liegen im Picnic-Korb`, "success");
       }
-      await load();
+      await loadRef.current();
     } catch (e) {
-      const text = errorText(e);
-      notify(text.startsWith("picnic_") ? "Picnic ist nicht angemeldet." : text, "error");
+      notify(errorText(e), "error");
+      // Refused as a whole, nothing was sent and the person's changes hold;
+      // otherwise part of it may be in the cart.
+      await loadRef.current(e instanceof RequestError && e.status === 409);
     } finally {
       setSending(false);
     }
@@ -282,6 +428,24 @@ const NeedsDialog = ({
                   Diese Zutaten kann die App weder zählen noch in den Korb legen. Einmal zuordnen
                   gilt für alle Gerichte mit derselben Zutat.
                 </Typography>
+                {/* Only where the groomer will still try; the other rows say so themselves.
+                    Switched off or without a key it links nothing, so nothing is promised. */}
+                {groomerReady && needs.unlinked.some((row) => row.auto_pending) && (
+                  <Box sx={{ display: "flex", alignItems: "center", gap: 1, flexWrap: "wrap", mb: 1 }}>
+                    <Typography variant="body2" sx={{ flex: "1 1 180px" }}>
+                      Wird automatisch zugeordnet.
+                    </Typography>
+                    <Button
+                      size="small"
+                      variant="outlined"
+                      onClick={assignNow}
+                      disabled={assigning}
+                      startIcon={assigning ? <CircularProgress size={14} color="inherit" /> : <AutoFixHighIcon />}
+                    >
+                      Jetzt zuordnen
+                    </Button>
+                  </Box>
+                )}
                 {needs.unlinked.map((row) => (
                   <Box
                     key={row.name}
@@ -307,6 +471,11 @@ const NeedsDialog = ({
                       {row.similar_stock.length > 0 && (
                         <Typography variant="caption" color="warning.main" component="div">
                           Im Vorrat: {hintText(row.similar_stock)}
+                        </Typography>
+                      )}
+                      {groomerReady && !row.auto_pending && (
+                        <Typography variant="caption" color="text.secondary" component="div">
+                          Wird nicht automatisch zugeordnet.
                         </Typography>
                       )}
                     </Box>
@@ -337,7 +506,7 @@ const NeedsDialog = ({
               variant="contained"
               startIcon={sending ? <CircularProgress size={16} /> : <ShoppingCartIcon />}
               onClick={toCart}
-              disabled={sending || chosen.length === 0 || !needs?.picnic_live}
+              disabled={sending || !upToDate || chosen.length === 0 || !needs?.picnic_live}
             >
               In den Picnic-Korb
             </Button>
@@ -355,7 +524,7 @@ const NeedsDialog = ({
           if (id === undefined) return;
           try {
             await linkIngredient(id, { ...choice, same_name: true });
-            await load();
+            await loadRef.current();
           } catch (e) {
             notify(errorText(e), "error");
           }

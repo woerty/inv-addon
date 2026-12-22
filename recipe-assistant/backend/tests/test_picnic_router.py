@@ -1,8 +1,15 @@
 import pytest
+import requests
 from httpx import AsyncClient
 
-from app.services.picnic.client import get_picnic_client
+from app.services import plan_ops
+from app.services.picnic import searches
+from app.services.picnic.client import PicnicAPIError, get_picnic_client
+from app.services.picnic.pacing import pacer
 from app.main import app
+from app.models.inventory import InventoryItem
+from app.services.groomer import runner
+from tests.conftest import TestingSessionLocal
 from tests.fixtures.picnic.fake_client import FakePicnicClient
 
 
@@ -98,6 +105,133 @@ async def test_cart_clear(client, override_picnic_client):
     assert resp.status_code == 200
     data = resp.json()
     assert data["total_items"] == 0
+
+
+@pytest.fixture
+async def cached_cart(override_picnic_client):
+    """The planner has read the cart a moment ago."""
+    plan_ops.forget_live_cart()
+    async with TestingSessionLocal() as db:
+        await plan_ops.cart_and_orders(db, override_picnic_client, enabled=True)
+    assert plan_ops.live_cart_fresh()
+    yield
+    plan_ops.forget_live_cart()
+
+
+CART_CHANGES = [
+    ("add", "add_product", {"picnic_id": "s100", "count": 3}),
+    ("remove", "remove_product", {"picnic_id": "s100", "count": 1}),
+    ("clear", "clear_cart", None),
+    ("slot", "set_delivery_slot", {"slot_id": "slot-1"}),  # Picnic answers with another cart
+]
+
+
+@pytest.mark.parametrize("path, method, body", CART_CHANGES)
+async def test_a_changed_cart_is_read_again_for_the_need(client, cached_cart, path, method, body):
+    assert (await client.post(f"/api/picnic/cart/{path}", json=body)).status_code == 200
+    assert plan_ops.live_cart_fresh() is False
+
+
+@pytest.mark.parametrize("error", [
+    requests.ReadTimeout("Read timed out."),
+    requests.JSONDecodeError("Expecting value", "", 0),
+    PicnicAPIError("INTERNAL", "Etwas ging schief", status_code=500),       # JSON, but no refusal
+], ids=["lost", "broken", "5xx in JSON"])
+@pytest.mark.parametrize("path, method, body", CART_CHANGES)
+async def test_a_cart_change_without_an_answer_counts_as_one(
+    client, override_picnic_client, cached_cart, monkeypatch, path, method, body, error
+):
+    """And the page says that it is open: after „abgelehnt" somebody would do it again."""
+    async def lost(*args, **kwargs):
+        raise error
+
+    monkeypatch.setattr(override_picnic_client, method, lost)
+    response = await client.post(f"/api/picnic/cart/{path}", json=body)
+    assert response.status_code == 502
+    assert response.json()["detail"]["error"] == (
+        "Picnic hat nicht richtig geantwortet. Vielleicht ist es trotzdem angekommen – bitte im Korb nachsehen.")
+    assert plan_ops.live_cart_fresh() is False
+
+
+@pytest.mark.parametrize("path, method, body", CART_CHANGES)
+async def test_a_refused_cart_change_is_still_called_one(
+    client, override_picnic_client, monkeypatch, path, method, body
+):
+    async def refused(*args, **kwargs):
+        raise PicnicAPIError("UNAVAILABLE", "Nicht lieferbar")
+
+    monkeypatch.setattr(override_picnic_client, method, refused)
+    response = await client.post(f"/api/picnic/cart/{path}", json=body)
+    assert (response.status_code, response.json()["detail"]["error"]) == (
+        502, "Picnic hat die Anfrage abgelehnt: Nicht lieferbar")
+
+
+@pytest.mark.parametrize("error", [
+    PicnicAPIError("HTTP_403", "Forbidden", status_code=403), requests.ReadTimeout("Read timed out."),
+], ids=["block", "lost"])
+async def test_a_change_whose_cart_cant_be_read_is_not_called_refused(
+    client, override_picnic_client, monkeypatch, error
+):
+    async def fails():
+        raise error
+
+    monkeypatch.setattr(override_picnic_client, "get_cart", fails)
+    response = await client.post("/api/picnic/cart/add", json={"picnic_id": "s1", "count": 1})
+    assert (response.status_code, response.json()["detail"]["error"]) == (
+        502, "Die Änderung ist angekommen, aber der Korb ließ sich danach nicht lesen. Bitte neu laden.")
+    assert override_picnic_client.added_products == [("s1", 1)]
+
+
+# ── The searches ──
+
+
+async def _search(client, q: str) -> tuple[int, object]:
+    response = await client.get("/api/picnic/search", params={"q": q})
+    body = response.json()
+    return response.status_code, [hit["picnic_id"] for hit in body["results"]] if response.is_success else body
+
+
+async def test_the_page_sends_picnic_thirty_searches_a_minute(client, override_picnic_client, monkeypatch):
+    now = 1000.0
+    monkeypatch.setattr(searches, "_clock", lambda: now)
+    first = await _search(client, "Suche 0")
+    assert first[0] == 200
+    for n in range(1, 30):
+        now += 1
+        assert (await _search(client, f"Suche {n}"))[0] == 200
+    assert pacer.search_count(caller_prefix="page") == 30
+
+    too_many = (429, {"detail": {"error":
+                "Zu viele Suchen bei Picnic in kurzer Zeit. Bitte in einer Minute noch einmal."}})
+    assert await _search(client, "noch eine") == too_many
+    assert await _search(client, " SUCHE   0 ") == first            # kept answers don't count
+    assert pacer.search_count(caller_prefix="page") == 30
+
+    now = 1060.0                                                    # the first is a minute old
+    assert (await _search(client, "noch eine"))[0] == 200
+    assert await _search(client, "und noch eine") == too_many
+
+
+async def test_a_failed_search_counts_and_is_not_kept(client, override_picnic_client, monkeypatch):
+    asked = []
+
+    async def search(q):
+        asked.append(q)
+        raise PicnicAPIError("DOWN", "Gerade nicht", status_code=500)
+
+    monkeypatch.setattr(override_picnic_client, "search", search)
+    assert [(await _search(client, "milch"))[0] for _ in range(31)] == [502] * 30 + [429]
+    assert len(asked) == 30
+
+
+@pytest.mark.parametrize("start, status", [
+    ({"order_id": "ord-9", "total_price": 5000}, 200),              # Picnic empties the cart
+    ({"error": {"code": "MIN_ORDER_VALUE", "message": "Zu wenig"}}, 409),
+])
+async def test_a_checkout_changes_the_cart_too(client, override_picnic_client, cached_cart, start, status):
+    override_picnic_client.checkout_start_results = [start]
+    assert (await client.post("/api/picnic/cart/checkout")).status_code == status
+    assert plan_ops.live_cart_fresh() is False
 
 
 async def test_get_pending_orders(client, override_picnic_client):
@@ -270,6 +404,17 @@ async def test_checkout_success(client, override_picnic_client):
     assert data["status"] == "FINISHED"
 
 
+async def test_checkout_without_an_answer_to_the_payment_is_no_error(client, override_picnic_client, monkeypatch):
+    async def lost(order_id):
+        raise requests.ReadTimeout("Read timed out.")
+
+    override_picnic_client.checkout_start_results = [{"order_id": "ord-9", "total_price": 5000}]
+    monkeypatch.setattr(override_picnic_client, "initiate_payment", lost)
+    resp = await client.post("/api/picnic/cart/checkout")
+    assert (resp.status_code, resp.json()) == (
+        200, {"order_id": "ord-9", "status": "PROCESSING", "total_price_cents": 5000})
+
+
 async def test_checkout_failure_returns_409(client, override_picnic_client):
     fake = override_picnic_client
     fake.cart = {"items": [], "total_price": 100, "mts": 42}
@@ -280,3 +425,25 @@ async def test_checkout_failure_returns_409(client, override_picnic_client):
     assert resp.status_code == 409
 
 
+@pytest.mark.parametrize("action, reasons", [
+    ("skip", []),                         # nothing booked in: nothing for the groomer
+    ("create_new", ["delivery"]),         # new rows: category, maybe "gilt als"
+    ("match_existing", ["delivery"]),     # a row filled up again counts as in stock
+])
+async def test_a_booked_in_delivery_requests_one_groomer_run(client: AsyncClient, monkeypatch, action, reasons):
+    async with TestingSessionLocal() as db:
+        db.add(InventoryItem(barcode="4014400900057", name="Vollmilch", quantity=0))
+        await db.commit()
+    requested: list[str] = []
+    monkeypatch.setattr(runner, "request_run", requested.append)
+    if action == "match_existing":
+        decisions = [{"picnic_id": "s100", "action": action, "target_barcode": "4014400900057"},
+                     {"picnic_id": "s200", "action": "skip"}]
+    else:
+        decisions = [{"picnic_id": "s100", "action": action}, {"picnic_id": "s200", "action": action}]
+
+    commit = await client.post("/api/picnic/import/commit",
+                               json={"delivery_id": "del-1", "decisions": decisions})
+
+    assert commit.status_code == 200, commit.text
+    assert requested == reasons            # one call per request, not per row

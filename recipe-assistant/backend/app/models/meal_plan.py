@@ -100,6 +100,13 @@ class DishIngredient(Base):
     picnic_name: Mapped[str | None] = mapped_column(String, nullable=True)
     #: Packs of the Picnic product one batch uses; fractions add up over a plan.
     packs: Mapped[float] = mapped_column(Float, nullable=False, default=1.0)
+    #: Who linked the Picnic product: "new" (nobody yet, open for the
+    #: groomer), "auto" (the groomer, sure), "unsure" (the groomer, please
+    #: check), "manual" (a person), "none" (no product wanted or found:
+    #: don't try again).
+    link_state: Mapped[str] = mapped_column(
+        String, nullable=False, default="new", server_default="new"
+    )
 
     dish: Mapped[Dish] = relationship(back_populates="ingredients")
 
@@ -127,6 +134,8 @@ class MealPlanEntry(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime, nullable=False, server_default=func.now()
     )
+    #: Set once the groomer has looked for a dish for this entry.
+    groomed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
     dish: Mapped[Dish | None] = relationship(lazy="selectin")
     persons: Mapped[list[Person]] = relationship(

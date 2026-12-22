@@ -15,7 +15,9 @@ export default defineConfig({
     proxy: {
       "/api": {
         target: "http://localhost:8000",
-        changeOrigin: true,
+        // The backend refuses changes from a page of another address (app/same_origin.py),
+        // so it has to see the one the browser asked for.
+        changeOrigin: false,
       },
     },
   },

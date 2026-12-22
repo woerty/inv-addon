@@ -12,6 +12,7 @@ const DashboardPage = lazy(() => import("./pages/DashboardPage"));
 const ScanPage = lazy(() => import("./pages/ScanPage"));
 const RecipesPage = lazy(() => import("./pages/RecipesPage"));
 const PlannerPage = lazy(() => import("./pages/PlannerPage"));
+const GroomerPage = lazy(() => import("./pages/GroomerPage"));
 const ChatPage = lazy(() => import("./pages/ChatPage"));
 const PersonsPage = lazy(() => import("./pages/PersonsPage"));
 const CatsPage = lazy(() => import("./pages/CatsPage"));
@@ -45,6 +46,7 @@ const App = () => {
               <Route path="/scan" element={<ScanPage />} />
               <Route path="/planner" element={<PlannerPage />} />
               <Route path="/recipes" element={<RecipesPage />} />
+              <Route path="/pflege" element={<GroomerPage />} />
               <Route path="/chat" element={<ChatPage />} />
               <Route path="/persons" element={<PersonsPage />} />
               <Route path="/cats" element={<CatsPage />} />

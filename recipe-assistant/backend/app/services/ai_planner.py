@@ -12,27 +12,20 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass, field
 from datetime import date, timedelta
-from functools import lru_cache
 
 import anthropic
 from pydantic import BaseModel, ValidationError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.config import get_settings
 from app.models.inventory import InventoryItem
 from app.models.meal_plan import SLOTS, Dish, MealPlanEntry
 from app.models.person import Person
 from app.schemas.planner import AssistantTurn, DishIn, IngredientIn
+from app.services.ai_json import AIError, ask_json, get_ai_client
 from app.services.meal_plan import apply_dish, cleanup_drafts, load_range, place_entry
 
 log = logging.getLogger("planner.ai")
-
-PLANNER_MODEL = "claude-opus-5-5"
-#: A safety classifier can decline a request; with this the API retries a
-#: declined one on the model Anthropic recommends, inside the same call.
-FALLBACK_BETA = "server-side-fallback-2026-07-01"
-MAX_TOKENS = 16000
 
 #: Days before the planned range whose meals are shown for variety.
 RECENT_DAYS = 14
@@ -207,15 +200,9 @@ class PlannerError(Exception):
         self.status_code = status_code
 
 
-@lru_cache
-def get_planner_ai() -> anthropic.AsyncAnthropic:
-    """The Claude client; a FastAPI dependency so tests can swap it.
-
-    Without a key in the add-on options the SDK looks for credentials in the
-    environment, which is what a dev machine signed in with `ant auth login`
-    has. If it finds none, the first request fails and ask() reports it.
-    """
-    return anthropic.AsyncAnthropic(api_key=get_settings().anthropic_api_key or None)
+#: The Claude client dependency. The same function object as
+#: ai_json.get_ai_client, so one override in the tests covers every caller.
+get_planner_ai = get_ai_client
 
 
 # --- Prompt ---
@@ -327,52 +314,20 @@ def build_messages(context: str, wish: str, history: list[AssistantTurn]) -> lis
 
 # --- Request ---
 
+#: The planner's own wording where it can say what to try instead.
+_PLANNER_TEXTS = {
+    "refusal": "Claude hat diesen Wunsch abgelehnt. Bitte anders formulieren.",
+    "max_tokens": (
+        "Die Antwort wurde zu lang. Bitte einen kürzeren Zeitraum oder weniger auf einmal planen."
+    ),
+}
+
 
 async def ask(client: anthropic.AsyncAnthropic, messages: list[dict]) -> PlanDraft:
     try:
-        response = await client.beta.messages.create(
-            model=PLANNER_MODEL,
-            max_tokens=MAX_TOKENS,
-            system=SYSTEM_PROMPT,
-            messages=messages,
-            # Thinking is always on for this model; effort is the dial.
-            output_config={
-                "effort": "medium",
-                "format": {"type": "json_schema", "schema": PLAN_SCHEMA},
-            },
-            betas=[FALLBACK_BETA],
-            fallbacks="default",
-        )
-    except anthropic.AuthenticationError as exc:
-        raise PlannerError(
-            "Der Anthropic-API-Schlüssel wurde abgelehnt. Bitte in den Add-on-Optionen prüfen.",
-            503,
-        ) from exc
-    except anthropic.RateLimitError as exc:
-        raise PlannerError("Claude ist gerade ausgelastet. Bitte gleich noch einmal versuchen.") from exc
-    except anthropic.APIStatusError as exc:
-        log.warning("planner request failed: %s %s", exc.status_code, exc.message)
-        raise PlannerError(f"Claude hat die Anfrage nicht angenommen ({exc.status_code}).") from exc
-    except anthropic.APIConnectionError as exc:
-        raise PlannerError("Claude ist nicht erreichbar. Besteht eine Internetverbindung?") from exc
-    except TypeError as exc:
-        # Without any credentials the SDK refuses before sending, as a TypeError.
-        if "authentication" not in str(exc):
-            raise
-        raise PlannerError(
-            "Kein Anthropic-API-Schlüssel hinterlegt. Bitte in den Add-on-Optionen eintragen.",
-            503,
-        ) from exc
-
-    if response.stop_reason == "refusal":
-        raise PlannerError("Claude hat diesen Wunsch abgelehnt. Bitte anders formulieren.")
-    if response.stop_reason == "max_tokens":
-        raise PlannerError(
-            "Die Antwort wurde zu lang. Bitte einen kürzeren Zeitraum oder weniger auf einmal planen."
-        )
-    text = next((block.text for block in response.content if block.type == "text"), None)
-    if text is None:
-        raise PlannerError("Claude hat keine Antwort geliefert. Bitte noch einmal versuchen.")
+        text = await ask_json(client, system=SYSTEM_PROMPT, messages=messages, schema=PLAN_SCHEMA)
+    except AIError as exc:
+        raise PlannerError(_PLANNER_TEXTS.get(exc.kind, exc.message), exc.status_code) from exc
     try:
         return PlanDraft.model_validate_json(text)
     except ValidationError as exc:

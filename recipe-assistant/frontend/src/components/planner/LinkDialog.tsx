@@ -137,12 +137,7 @@ const LinkDialog = ({
         }))
       );
     } catch (e) {
-      const text = errorText(e);
-      setError(
-        text.startsWith("picnic_")
-          ? "Picnic ist nicht eingerichtet oder nicht angemeldet."
-          : text
-      );
+      setError(errorText(e));
     } finally {
       setSearching(false);
     }

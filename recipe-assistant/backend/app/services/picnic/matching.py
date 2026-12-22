@@ -42,9 +42,19 @@ class MatchSuggestionResult:
     reason: str
 
 
+def ingredient_key(name: str) -> str:
+    """What makes two dish ingredients the same one, which then share a Picnic
+    product: the whole name, whatever its case ("ß" is "ss"), spaces collapsed.
+    Everything else counts: "Tomaten (Dose, gehackt)" is not "Tomaten", nor
+    "Milch 3,5 %" "Milch". For names that only have to sound alike there is
+    normalize_name."""
+    return " ".join(name.casefold().split())
+
+
 def normalize_name(raw: str) -> str:
     """Lowercase, strip brand-in-parens, strip percentage annotations, strip
-    unit strings, collapse whitespace, and transliterate German umlauts."""
+    unit strings, collapse whitespace, and transliterate German umlauts. For
+    comparing names loosely; it is no key (see ingredient_key)."""
     if not raw:
         return ""
     s = raw.lower().translate(_UMLAUT_MAP)

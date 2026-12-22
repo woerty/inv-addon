@@ -1,6 +1,12 @@
 """Meal planner: dishes, plan entries, proposals."""
 
+import pytest
 from httpx import AsyncClient
+from sqlalchemy import select
+
+from app.models.meal_plan import DishIngredient
+from app.services.groomer import ingredients
+from tests.conftest import TestingSessionLocal
 
 MONDAY = "2026-12-21"
 TUESDAY = "2026-12-22"
@@ -113,6 +119,28 @@ async def test_linking_an_ingredient_links_the_same_name_elsewhere(client: Async
     ] == "s7"
 
 
+@pytest.mark.parametrize("name, other", [
+    ("Tomaten", "Tomaten (Dose, gehackt)"), ("Tomaten (Dose)", "Tomaten"),
+    ("Milch", "Milch 3,5 %"), ("Joghurt 150 g", "Joghurt"), ("Öl/Butter", "Öl Butter"),
+])
+async def test_a_product_is_shared_only_under_the_whole_name(client: AsyncClient, name: str, other: str):
+    """Fresh tomatoes are not the canned ones: each name gets its own product."""
+    dish = (await client.post("/api/planner/dishes", json={"name": "A", "ingredients": [
+        {"name": name, "amount": "1"}, {"name": other, "amount": "1"}]})).json()
+    r = await client.put(f"/api/planner/ingredients/{dish['ingredients'][0]['id']}/link",
+                         json={"picnic_id": "c1", "picnic_name": "Produkt c1", "packs": 1})
+    assert r.json() == {"changed": 1}
+
+    # Capitals and spaces make no other name; everything else does.
+    r = await client.post("/api/planner/dishes", json={"name": "B", "ingredients": [
+        {"name": name.upper().replace(" ", "  "), "amount": "1"}, {"name": other, "amount": "1"}]})
+    assert [(i["picnic_id"], i["link_state"]) for i in r.json()["ingredients"]] == [("c1", "auto"), (None, "new")]
+
+    for asked, known in ((name, ["c1"]), (other, [])):
+        r = await client.get("/api/planner/link-suggestions", params={"name": asked})
+        assert [s["picnic_id"] for s in r.json() if s["used_before"]] == known
+
+
 async def test_entry_defaults_to_the_whole_household(client: AsyncClient):
     anna, ben = await _person(client, "Anna"), await _person(client, "Ben")
     dish = await _dish(client)
@@ -222,3 +250,142 @@ async def test_plan_survives_deleting_a_dish_or_a_person(client: AsyncClient):
     assert (kept["id"], kept["title"], kept["dish_id"], kept["person_ids"]) == (
         entry["id"], "Bolo", None, [anna["id"]],
     )
+
+
+# --- link_state: who linked an ingredient (the groomer works on "new") ---
+
+
+async def _ingredients(client: AsyncClient, *items: dict, name: str = "Gericht") -> list[dict]:
+    r = await client.post("/api/planner/dishes", json={"name": name, "ingredients": list(items)})
+    assert r.status_code == 201, r.text
+    return r.json()["ingredients"]
+
+
+def _link(item: dict) -> tuple:
+    return (item["picnic_id"], item["packs"], item["link_state"])
+
+
+async def test_staples_are_settled(client: AsyncClient):
+    [salt] = await _ingredients(client, {"name": "Salz", "staple": True})
+    assert salt["link_state"] == "none"
+
+
+async def test_a_product_brings_its_state_or_counts_as_set_by_hand(client: AsyncClient):
+    items = await _ingredients(
+        client,
+        *({"name": f"Zutat {i}", "picnic_id": f"p{i}", **({"link_state": state} if state else {})}
+          for i, state in enumerate(["auto", "unsure", "manual", "new", None, "none", "kaputt"])),
+    )
+    # "new" with a product = packs still open for the groomer; it stays so.
+    assert [i["link_state"] for i in items] == [
+        "auto", "unsure", "manual", "new", "manual", "manual", "manual"]
+
+
+async def test_same_name_and_amount_takes_product_packs_and_state(client: AsyncClient):
+    await _ingredients(
+        client,
+        {"name": "Spaghetti", "amount": "250 g", "picnic_id": "s200", "packs": 0.5},
+        {"name": "Tomaten", "amount": "400 g", "picnic_id": "t1", "packs": 0.8, "link_state": "unsure"},
+    )
+    spaghetti, tomaten = await _ingredients(
+        client, {"name": "spaghetti", "amount": "250 g"}, {"name": "Tomaten", "amount": "400 g"}
+    )
+    # A person's link becomes the groomer's when it is copied: undo may take it back.
+    assert _link(spaghetti) == ("s200", 0.5, "auto")
+    assert _link(tomaten) == ("t1", 0.8, "unsure")
+
+
+async def test_same_name_other_amount_takes_the_product_and_leaves_the_packs_open(client: AsyncClient):
+    await _ingredients(client, {"name": "Spaghetti", "amount": "250 g", "picnic_id": "s200", "packs": 0.5})
+    [other] = await _ingredients(client, {"name": "Spaghetti", "amount": "1 kg", "packs": 3})
+    assert _link(other) == ("s200", 1.0, "new")
+
+
+async def test_without_a_product_the_ingredient_waits_unless_none_is_said(client: AsyncClient):
+    items = await _ingredients(
+        client,
+        {"name": "Safranfäden", "link_state": "none"},
+        {"name": "Knoblauch"},
+        {"name": "Ingwer", "link_state": "auto"},
+    )
+    assert [_link(i) for i in items] == [(None, 1.0, "none"), (None, 1.0, "new"), (None, 1.0, "new")]
+
+    # The dish form sends the states back; a saved "none" stays.
+    dish_id = (await client.get("/api/planner/dishes")).json()[0]["id"]
+    r = await client.put(f"/api/planner/dishes/{dish_id}",
+                         json={"name": "Gericht", "ingredients": items})
+    assert [i["link_state"] for i in r.json()["ingredients"]] == ["none", "new", "new"]
+
+
+async def test_a_product_removed_in_the_dish_form_stays_removed(client: AsyncClient):
+    """× on the product sends "none": the person decided "no product". A new dish
+    does not take the product another dish uses for the same name, and a saved
+    one keeps "none"."""
+    await _ingredients(client, {"name": "Lauch", "amount": "1 Stange", "picnic_id": "s7",
+                                "picnic_name": "Bio Lauch", "packs": 0.5}, name="A")
+    # New dish: "none" comes before the same-name copy.
+    [fresh] = await _ingredients(
+        client, {"name": "Lauch", "amount": "1 Stange", "link_state": "none"}, name="B")
+    assert _link(fresh) == (None, 1.0, "none")
+
+    # A dish that took the product, saved again with the product removed.
+    [copied] = await _ingredients(client, {"name": "Lauch", "amount": "1 Stange"}, name="C")
+    assert _link(copied) == ("s7", 0.5, "auto")
+    dish_c = next(d for d in (await client.get("/api/planner/dishes")).json() if d["name"] == "C")
+    removed = {key: value for key, value in copied.items() if key != "id"}
+    removed.update(picnic_id=None, picnic_name=None, packs=1, link_state="none")
+    r = await client.put(f"/api/planner/dishes/{dish_c['id']}",
+                         json={"name": "C", "ingredients": [removed]})
+    assert r.status_code == 200, r.text
+    [after] = r.json()["ingredients"]
+    assert _link(after) == (None, 1.0, "none")
+
+
+async def test_an_ingredient_saved_as_none_is_not_open_for_the_groomer(client: AsyncClient):
+    """The groomer's open set (`new`) leaves out a row a person saved as "none",
+    also when another dish links the same name."""
+    await _ingredients(client, {"name": "Lauch", "amount": "1 Stange", "picnic_id": "s7",
+                                "picnic_name": "Bio Lauch", "packs": 0.5}, name="A")
+    await _ingredients(
+        client,
+        {"name": "Lauch", "amount": "2 Stangen", "link_state": "none"},
+        {"name": "Liebstöckel", "amount": "1 Bund", "link_state": "none"},
+        {"name": "Knoblauch", "amount": "1 Zehe"},
+        name="B",
+    )
+    async with TestingSessionLocal() as db:
+        open_names = (await db.execute(
+            select(DishIngredient.name).where(*ingredients._OPEN))).scalars().all()
+        assert sorted(open_names) == ["Knoblauch"]
+        assert await ingredients.pending_count(db) == 1
+
+
+async def test_linking_by_hand_is_manual_and_unlinking_is_none(client: AsyncClient):
+    [first] = await _ingredients(client, {"name": "Lauch", "amount": "1 Stange"}, name="A")
+    await _ingredients(client, {"name": "lauch", "amount": "1 Stange"}, name="B")
+    [other] = await _ingredients(client, {"name": "Lauch", "amount": "3 Stangen", "packs": 2}, name="C")
+
+    r = await client.put(f"/api/planner/ingredients/{first['id']}/link",
+                         json={"picnic_id": "s7", "picnic_name": "Bio Lauch", "packs": 0.5})
+    assert r.json() == {"changed": 3}
+    dishes = (await client.get("/api/planner/dishes")).json()
+    # Another amount gets the product but keeps its packs: the groomer estimates them.
+    assert [_link(i) for d in dishes for i in d["ingredients"]] == [
+        ("s7", 0.5, "manual"), ("s7", 0.5, "manual"), ("s7", 2.0, "new")]
+
+    await client.put(f"/api/planner/ingredients/{other['id']}/link", json={"picnic_id": None})
+    dishes = (await client.get("/api/planner/dishes")).json()
+    assert [_link(i) for d in dishes for i in d["ingredients"]] == [
+        ("s7", 0.5, "manual"), ("s7", 0.5, "manual"), (None, 1.0, "none")]
+
+
+async def test_needs_flag_products_the_groomer_was_unsure_about(client: AsyncClient):
+    r = await client.post("/api/planner/dishes", json={"name": "Bolo", "ingredients": [
+        {"name": "Spaghetti", "picnic_id": "s200", "picnic_name": "Barilla", "packs": 0.5,
+         "link_state": "unsure"},
+        {"name": "Tomaten", "picnic_id": "t1", "picnic_name": "Rispe", "link_state": "auto"},
+    ]})
+    await _entry(client, dish_id=r.json()["id"])
+
+    needs = (await client.get("/api/planner/needs", params={"start": MONDAY, "end": SUNDAY})).json()
+    assert {item["picnic_id"]: item["unsure"] for item in needs["items"]} == {"s200": True, "t1": False}

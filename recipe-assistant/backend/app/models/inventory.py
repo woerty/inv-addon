@@ -42,6 +42,8 @@ class InventoryItem(Base):
     updated_date: Mapped[datetime] = mapped_column(
         DateTime, nullable=False, server_default=func.now(), onupdate=func.now()
     )
+    #: Set once the groomer has tidied this row (category, name).
+    groomed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
     storage_location: Mapped[StorageLocation | None] = relationship(
         back_populates="items"

@@ -37,10 +37,32 @@ import type {
   ToCartResponse,
   LinkSuggestion,
   PlannerAssistantResponse,
+  GroomerStatus,
+  GroomerRunResponse,
+  GroomLogEntry,
+  GroomLogAction,
 } from "../types";
 
 const basePath = new URL(document.baseURI).pathname.replace(/\/$/, "");
 const BASE = `${basePath}/api`;
+
+/** What request() throws. */
+export class RequestError extends Error {
+  /** The add-on's HTTP status; null when it gave no answer: whether it did what
+   *  it was asked, nobody knows. */
+  status: number | null;
+
+  constructor(message: string, status: number | null) {
+    super(message);
+    this.status = status;
+  }
+}
+
+/** Codes the add-on sends where people should read a sentence. */
+const SENTENCES: Record<string, string> = {
+  picnic_not_configured: "Picnic ist nicht eingerichtet.",
+  picnic_reauth_required: "Picnic ist nicht angemeldet. Bitte auf der Picnic-Seite neu anmelden.",
+};
 
 async function request<T>(
   path: string,
@@ -53,7 +75,7 @@ async function request<T>(
       ...options,
     });
   } catch (e) {
-    throw new Error(`Netzwerkfehler: Server nicht erreichbar (${path})`);
+    throw new RequestError(`Netzwerkfehler: Server nicht erreichbar (${path})`, null);
   }
   if (!response.ok) {
     const error = await response.json().catch(() => null);
@@ -68,9 +90,15 @@ async function request<T>(
     } else {
       detail = `HTTP ${response.status}: ${response.statusText}`;
     }
-    throw new Error(detail);
+    // Home Assistant stands in between: its gateway errors come without a detail.
+    const unanswered = !rawDetail && [502, 503, 504].includes(response.status);
+    throw new RequestError(SENTENCES[detail] ?? detail, unanswered ? null : response.status);
   }
-  return response.json();
+  try {
+    return await response.json();
+  } catch (e) {
+    throw new RequestError(`Netzwerkfehler: Antwort abgebrochen (${path})`, null);
+  }
 }
 
 // Inventory
@@ -443,3 +471,21 @@ export const askPlanner = (
     method: "POST",
     body: JSON.stringify({ start, end, message, history }),
   });
+
+// Groomer ("Pflege")
+export const getGroomerStatus = () => request<GroomerStatus>("/groomer/status");
+
+/** A run by hand, in the background; follow it through getGroomerStatus. */
+export const runGroomer = () => request<GroomerRunResponse>("/groomer/run", { method: "POST" });
+
+/** Newest first; `open` keeps only what still waits for a person. */
+export const getGroomLog = ({
+  open = false,
+  limit = 50,
+  offset = 0,
+}: { open?: boolean; limit?: number; offset?: number } = {}) =>
+  request<GroomLogEntry[]>(`/groomer/log?open=${open}&limit=${limit}&offset=${offset}`);
+
+/** Returns the entry with its new status; a conflict throws its German sentence. */
+export const groomLogAction = (id: number, action: GroomLogAction) =>
+  request<GroomLogEntry>(`/groomer/log/${id}/${action}`, { method: "POST" });

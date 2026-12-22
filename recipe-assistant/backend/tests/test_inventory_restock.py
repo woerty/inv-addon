@@ -1,25 +1,30 @@
 """Integration tests for the restock trigger firing through inventory
-decrement paths. Covers scan-out, /remove, and PUT /{barcode} (manual
-quantity edit). Each test seeds a TrackedProduct directly in the DB
+decrement paths. Covers scan-out, /remove, PUT /{barcode} (manual
+quantity edit) and DELETE. Each test seeds a TrackedProduct directly in the DB
 because the /api/tracked-products/* router is added in a later task.
 
-Since these HTTP-level tests run without a configured Picnic client,
-check_and_enqueue gracefully logs a warning and returns None (no cart
-addition). The tests verify:
+Without a configured Picnic client the restock queue adds nothing, and most
+tests don't wait for it. They verify:
   - Inventory row behavior (zombie/delete, quantity changes) is correct.
   - HTTP responses are correct.
   - The restock path does not crash or break the response when no Picnic
     client is available.
 """
 
+import asyncio
+import logging
 from unittest.mock import AsyncMock
 
 import pytest
 from httpx import AsyncClient
 from sqlalchemy import select
 
+from app.config import Settings
+from app.main import app
 from app.models.inventory import InventoryItem
+from app.models.log import InventoryLog
 from app.models.tracked_product import TrackedProduct
+from app.services import restock_queue
 from tests.conftest import TestingSessionLocal
 
 
@@ -163,17 +168,15 @@ async def test_scan_in_into_zombie_revives_row(client: AsyncClient):
 
 
 @pytest.mark.asyncio
-async def test_delete_endpoint_triggers_restock_check(client: AsyncClient, monkeypatch):
-    """DELETE /{barcode} on a tracked product must fire check_and_enqueue with
-    new_quantity=0 — without this fix, explicit-delete bypassed auto-restock.
+async def test_delete_endpoint_triggers_restock_check(client: AsyncClient, page_queue, monkeypatch):
+    """DELETE /{barcode} on a tracked product must have its rule checked with
+    a quantity of 0 — without this fix, explicit-delete bypassed auto-restock.
     """
     from tests.fixtures.picnic.fake_client import FakePicnicClient
 
     fake = FakePicnicClient()
-    monkeypatch.setattr(
-        "app.routers.inventory._opt_picnic_client",
-        AsyncMock(return_value=fake),
-    )
+    monkeypatch.setattr(restock_queue, "RESTOCK_SETTLE_S", 0)
+    monkeypatch.setattr(page_queue, "_picnic_factory", lambda: fake)
 
     await _seed(barcode="b1", quantity=1)  # tracked: min=2, target=5
 
@@ -183,29 +186,29 @@ async def test_delete_endpoint_triggers_restock_check(client: AsyncClient, monke
     # Inventory row gone (explicit delete intent preserved)
     assert await _inventory_row("b1") is None
     # Picnic cart got the target quantity
+    await page_queue.idle()
     assert fake.added_products == [("s100", 5)]
 
 
 @pytest.mark.asyncio
-async def test_delete_endpoint_without_tracked_rule_no_restock(client: AsyncClient, monkeypatch):
+async def test_delete_endpoint_without_tracked_rule_no_restock(client: AsyncClient, page_queue, monkeypatch):
     """Untracked deletes don't touch the cart."""
     from tests.fixtures.picnic.fake_client import FakePicnicClient
 
     fake = FakePicnicClient()
-    monkeypatch.setattr(
-        "app.routers.inventory._opt_picnic_client",
-        AsyncMock(return_value=fake),
-    )
+    monkeypatch.setattr(restock_queue, "RESTOCK_SETTLE_S", 0)
+    monkeypatch.setattr(page_queue, "_picnic_factory", lambda: fake)
 
     await _seed(barcode="b2", quantity=1, tracked=False)
 
     response = await client.delete("/api/inventory/b2")
     assert response.status_code == 200
+    await page_queue.idle()
     assert fake.added_products == []
 
 
 @pytest.mark.asyncio
-async def test_json_import_below_threshold_triggers_restock(client: AsyncClient, monkeypatch):
+async def test_json_import_below_threshold_triggers_restock(client: AsyncClient, page_queue, monkeypatch):
     """JSON import overwriting quantity below threshold must trigger restock."""
     import io
     import json
@@ -213,10 +216,8 @@ async def test_json_import_below_threshold_triggers_restock(client: AsyncClient,
     from tests.fixtures.picnic.fake_client import FakePicnicClient
 
     fake = FakePicnicClient()
-    monkeypatch.setattr(
-        "app.routers.inventory._opt_picnic_client",
-        AsyncMock(return_value=fake),
-    )
+    monkeypatch.setattr(restock_queue, "RESTOCK_SETTLE_S", 0)
+    monkeypatch.setattr(page_queue, "_picnic_factory", lambda: fake)
 
     # Seed: tracked product (min=2, target=5) with current quantity 5 (at target)
     await _seed(barcode="b1", quantity=5)
@@ -232,6 +233,7 @@ async def test_json_import_below_threshold_triggers_restock(client: AsyncClient,
     response = await client.post("/api/inventory/import", files=files)
     assert response.status_code == 200
 
+    await page_queue.idle()
     # needed = 5 - 1 = 4
     assert fake.added_products == [("s100", 4)]
 
@@ -262,7 +264,7 @@ async def test_scan_out_to_zero_keeps_a_row_tracked_under_another_ean(client: As
 
 
 @pytest.mark.asyncio
-async def test_backup_import_does_no_live_picnic_lookups(client: AsyncClient, monkeypatch):
+async def test_backup_import_does_no_live_picnic_lookups(client: AsyncClient, page_queue, monkeypatch):
     """One GTIN lookup per imported row was exactly the burst that got the
     Picnic account blocked; linking is left to the throttled reconcile."""
     import json
@@ -270,7 +272,8 @@ async def test_backup_import_does_no_live_picnic_lookups(client: AsyncClient, mo
     from tests.fixtures.picnic.fake_client import FakePicnicClient
 
     fake = FakePicnicClient()
-    monkeypatch.setattr("app.routers.inventory.get_picnic_client", lambda: fake)
+    monkeypatch.setattr(restock_queue, "RESTOCK_SETTLE_S", 0)
+    monkeypatch.setattr(page_queue, "_picnic_factory", lambda: fake)
     async with TestingSessionLocal() as session:
         session.add(
             TrackedProduct(
@@ -292,4 +295,138 @@ async def test_backup_import_does_no_live_picnic_lookups(client: AsyncClient, mo
     )
 
     assert response.status_code == 200
+    async with asyncio.timeout(5):  # none of them is short, so no pauses for Picnic either
+        await page_queue.idle()
     assert fake.gtin_calls == []
+
+
+async def test_a_backup_is_stored_before_picnic_is_asked(client: AsyncClient, page_queue, monkeypatch):
+    """It changes every row of the inventory: nobody could book until Picnic has answered."""
+    import json
+
+    from tests.fixtures.picnic.fake_client import FakePicnicClient
+
+    fake = FakePicnicClient()
+    asked, release = asyncio.Event(), asyncio.Event()
+
+    async def slow_cart():
+        asked.set()
+        await release.wait()
+        return {"items": []}
+
+    fake.get_cart = slow_cart
+    monkeypatch.setattr(restock_queue, "RESTOCK_SETTLE_S", 0)
+    monkeypatch.setattr(page_queue, "_picnic_factory", lambda: fake)
+    await _seed(barcode="b1", quantity=5)
+    backup = {"inventory": [{"barcode": "b1", "name": "Milch", "quantity": 0}]}
+
+    async with asyncio.timeout(5):
+        response = await client.post(
+            "/api/inventory/import", files={"file": ("backup.json", json.dumps(backup), "application/json")}
+        )
+        await asked.wait()
+        assert response.json() == {"message": "1 Artikel importiert."}
+        assert (await client.post("/api/inventory/scan-in", json={"barcode": "b1"})).json()["quantity"] == 1
+    release.set()
+    await page_queue.idle()
+    assert fake.added_products == [("s100", 4)]  # what was scanned in meanwhile counts
+
+
+@pytest.mark.parametrize(
+    "method,path,body,left",
+    [
+        ("POST", "scan-out", {"barcode": "b1"}, 1),  # the scanner
+        ("POST", "remove", {"barcode": "b1"}, 1),  # the scan page
+        ("PUT", "b1", {"quantity": 1}, 1),  # the inventory page
+        ("DELETE", "b1", None, None),
+    ],
+)
+async def test_taking_out_answers_while_picnic_is_blocked(
+    client: AsyncClient, page_queue, monkeypatch, method, path, body, left
+):
+    """Reading the cart may take half a minute. The booking is done and
+    answered by then, and the top-up follows."""
+    from tests.fixtures.picnic.fake_client import FakePicnicClient
+
+    fake = FakePicnicClient()
+    asked, release = asyncio.Event(), asyncio.Event()
+
+    async def blocked_cart():
+        asked.set()
+        await release.wait()
+        return {"items": []}
+
+    fake.get_cart = blocked_cart
+    monkeypatch.setattr(restock_queue, "RESTOCK_SETTLE_S", 0)
+    monkeypatch.setattr(page_queue, "_picnic_factory", lambda: fake)
+    await _seed(barcode="b1", quantity=2)  # tracked: min=2, target=5
+
+    async with asyncio.timeout(5):
+        response = await client.request(method, f"/api/inventory/{path}", json=body)
+        await asked.wait()
+    assert response.status_code == 200
+    row = await _inventory_row("b1")
+    assert (row.quantity if row else None, fake.added_products) == (left, [])
+
+    release.set()
+    await page_queue.idle()
+    assert fake.added_products == [("s100", 5 - (left or 0))]
+
+
+async def test_a_row_of_scans_asks_picnic_once(client: AsyncClient, page_queue, monkeypatch):
+    from tests.fixtures.picnic.fake_client import FakePicnicClient
+
+    fake = FakePicnicClient()
+    fake.get_cart = AsyncMock(return_value={"items": []})
+    monkeypatch.setattr(restock_queue, "RESTOCK_SETTLE_S", 0.5)
+    monkeypatch.setattr(page_queue, "_picnic_factory", lambda: fake)
+    await _seed(barcode="b1", quantity=4)
+
+    for _ in range(3):
+        await client.post("/api/inventory/scan-out", json={"barcode": "b1"})
+    await page_queue.idle()
+
+    assert (fake.get_cart.await_count, fake.added_products) == (1, [("s100", 4)])
+
+
+async def test_more_on_the_page_checks_no_rule(client: AsyncClient, page_queue):
+    await _seed(barcode="b1", quantity=1)
+    await client.put("/api/inventory/b1", json={"quantity": 9})
+    await client.put("/api/inventory/b1", json={"include_in_sheet": True})
+    assert page_queue._due == {}
+
+
+@pytest.mark.parametrize("quantity", [0, -1])
+async def test_the_page_scans_an_empty_kept_row_out_to_zero(client: AsyncClient, quantity):
+    await _seed(barcode="b1", quantity=quantity)
+    response = await client.post("/api/inventory/remove", json={"barcode": "b1"})
+    assert response.json() == {"message": 'Produkt "Milch" war schon leer. Verbleibend: 0'}
+    assert (await _inventory_row("b1")).quantity == 0
+    async with TestingSessionLocal() as session:
+        assert (await session.execute(select(InventoryLog))).all() == []
+
+
+async def test_the_queue_is_in_the_addon_log_without_the_link(monkeypatch, capfd):
+    """Its info lines say why something was not bought. The link's logger has
+    the only handler, and the page's queue needs it with the link off, too."""
+    shown = logging.getLogger("ass3_link")
+    for name, value in (("handlers", []), ("propagate", True), ("level", logging.NOTSET)):
+        monkeypatch.setattr(shown, name, value)
+    shown.manager._clear_cache()
+    monkeypatch.setattr("app.main.get_settings", lambda: Settings(
+        database_url="postgresql+asyncpg://not-asked", groomer_enabled=False,
+        ass3_url="", ass3_token="", picnic_email="", picnic_password="",
+    ))
+    try:
+        async with app.router.lifespan_context(app):
+            logging.getLogger("ass3_link.restock").info("restock left to the next reconcile: busy")
+    finally:
+        shown.manager._clear_cache()
+    assert "INFO ass3_link.restock: restock left to the next reconcile: busy" in capfd.readouterr().err
+
+
+async def test_adding_on_the_page_starts_at_zero(client: AsyncClient):
+    """Rows below 0 are left from before the page's scan-out stopped at 0."""
+    await _seed(barcode="b1", quantity=-1)
+    await client.post("/api/inventory/barcode", json={"barcode": "b1"})
+    assert (await _inventory_row("b1")).quantity == 1

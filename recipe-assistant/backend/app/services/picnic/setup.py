@@ -16,9 +16,10 @@ import json
 import sys
 from pathlib import Path
 
-from python_picnic_api2 import PicnicAPI, Picnic2FAError, Picnic2FARequired
+from python_picnic_api2 import Picnic2FAError, Picnic2FARequired
 
 from app.config import get_settings
+from app.services.picnic.client import new_picnic_api
 
 
 def main() -> int:
@@ -32,7 +33,7 @@ def main() -> int:
         return 2
 
     print(f"logging in as {email} ({country})...")
-    api = PicnicAPI(country_code=country)
+    api = new_picnic_api(country)
     try:
         api.login(email, password)
         print("login succeeded without 2FA")

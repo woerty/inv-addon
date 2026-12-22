@@ -10,6 +10,9 @@ All business logic lives in app.services.picnic.*. This module's jobs are:
       PicnicLoginNotInProgress -> 409 {"error": "no_login_in_progress"}
       PicnicLoginInvalidCode   -> 400 {"error": "invalid_2fa_code"}
       ValueError               -> 409 (already imported / missing target barcode)
+      CartBusy                 -> 409 with its German sentence (app.main)
+      a cart change without an answer, or without a look at the cart after it
+                               -> 502 with a German sentence that says so
       other unexpected         -> 500 (logged via log.exception, handled by FastAPI)
 
 Tests swap the Picnic client by overriding the get_picnic_client dependency:
@@ -19,6 +22,7 @@ Tests swap the Picnic client by overriding the get_picnic_client dependency:
 from __future__ import annotations
 
 import logging
+from collections.abc import Awaitable
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -51,12 +55,16 @@ from app.schemas.picnic import (
     ProductDetailResponse,
     SetSlotRequest,
 )
+from app.services import plan_ops
+from app.services.cart_claim import claim_cart
+from app.services.groomer import runner
+from app.services.picnic import searches
 from app.services.picnic.bundles import parse_bundles
 from app.services.picnic.cart import (
     _parse_cart_quantities,
     parse_cart_response,
 )
-from app.services.picnic.catalog import get_product, search_products
+from app.services.picnic.catalog import get_product
 from app.services.picnic.checkout import (
     PicnicCheckoutError,
     parse_delivery_slots,
@@ -68,7 +76,7 @@ from app.services.picnic.client import (
     PicnicClientProtocol,
     PicnicNotConfigured,
     PicnicReauthRequired,
-    get_picnic_client,
+    surely_refused,
 )
 from app.services.picnic.import_flow import (
     commit_import_decisions,
@@ -80,12 +88,17 @@ from app.services.picnic.login import (
     PicnicLoginSession,
     get_login_session,
 )
+from app.services.picnic.pacing import PacedPicnic, page_picnic
 
 log = logging.getLogger("picnic.router")
 
 router = APIRouter()
 
-MAX_SEARCH_RESULTS = 50
+TOO_MANY_SEARCHES = "Zu viele Suchen bei Picnic in kurzer Zeit. Bitte in einer Minute noch einmal."
+CHANGE_IS_OPEN = (
+    "Picnic hat nicht richtig geantwortet. Vielleicht ist es trotzdem angekommen – bitte im Korb nachsehen."
+)
+CHANGED_BUT_UNREAD = "Die Änderung ist angekommen, aber der Korb ließ sich danach nicht lesen. Bitte neu laden."
 
 
 def _feature_enabled() -> bool:
@@ -102,7 +115,7 @@ def _require_enabled():
 
 
 @router.get("/status", response_model=PicnicStatusResponse)
-async def status(client: PicnicClientProtocol = Depends(get_picnic_client)):
+async def status(client: PicnicClientProtocol = Depends(page_picnic)):
     if not _feature_enabled():
         return PicnicStatusResponse(enabled=False, needs_login=False, account=None)
     try:
@@ -199,7 +212,7 @@ async def login_verify(
 
 @router.post("/import/fetch", response_model=ImportFetchResponse)
 async def import_fetch(
-    client: PicnicClientProtocol = Depends(get_picnic_client),
+    client: PicnicClientProtocol = Depends(page_picnic),
     db: AsyncSession = Depends(get_db),
 ):
     _require_enabled()
@@ -216,13 +229,15 @@ async def import_fetch(
 @router.post("/import/commit", response_model=ImportCommitResponse)
 async def import_commit(
     req: ImportCommitRequest,
-    client: PicnicClientProtocol = Depends(get_picnic_client),
+    client: PicnicClientProtocol = Depends(page_picnic),
     db: AsyncSession = Depends(get_db),
 ):
     _require_enabled()
     try:
         response = await commit_import_decisions(db, client, req.delivery_id, req.decisions)
         await db.commit()
+        if response.imported or response.created or response.promoted:
+            runner.request_run("delivery")  # new or refilled rows
         return response
     except ValueError as e:
         raise HTTPException(status_code=409, detail=str(e))
@@ -233,20 +248,24 @@ async def import_commit(
 @router.get("/search", response_model=PicnicSearchResponse)
 async def search(
     q: str,
-    client: PicnicClientProtocol = Depends(get_picnic_client),
+    client: PicnicClientProtocol = Depends(page_picnic),
     db: AsyncSession = Depends(get_db),
 ):
     """Free-text Picnic catalog search. Optional fallback for the rare case
     where an inventory item has no EAN or get_article_by_gtin missed.
 
-    Capped at MAX_SEARCH_RESULTS entries per request to bound catalog upsert
-    cost. Short queries (<2 chars) are rejected to avoid cheap abuse.
+    Capped at searches.MAX_HITS entries per request to bound catalog upsert
+    cost. Short queries (<2 chars) are rejected to avoid cheap abuse. All pages
+    together get so many searches a minute; the kept answers don't count.
     """
     _require_enabled()
     if len(q.strip()) < 2:
         raise HTTPException(status_code=400, detail={"error": "query_too_short"})
-    results = await search_products(db, client, q, limit=MAX_SEARCH_RESULTS)
-    await db.commit()
+    results = searches.kept_hits(q)
+    if results is None:
+        if not searches.admit_page_search():
+            raise HTTPException(status_code=429, detail={"error": TOO_MANY_SEARCHES})
+        results = await searches.search(db, client, q)
     return PicnicSearchResponse(results=results)
 
 
@@ -254,7 +273,7 @@ async def search(
 async def debug_raw_offers(
     q: str | None = None,
     article: str | None = None,
-    client: PicnicClientProtocol = Depends(get_picnic_client),
+    client: PicnicClientProtocol = Depends(page_picnic),
 ):
     """Debug: dump raw Picnic search + cart payloads, unfiltered.
 
@@ -345,9 +364,27 @@ async def clear_cache_entry(picnic_id: str, db: AsyncSession = Depends(get_db)):
 
 # ── Cart endpoints ────────────────────────────────────────────────────────────
 
+async def _changed_cart(client: PicnicClientProtocol, change: Awaitable[Any]) -> CartResponse:
+    """Send `change`, and answer with the cart after it. Whoever hears „abgelehnt" or
+    „fehlgeschlagen" tries again, so neither is said of what Picnic may have done."""
+    try:
+        with plan_ops.changing_cart():
+            await change
+    except Exception as exc:
+        if surely_refused(exc):
+            raise  # app.main says how
+        log.exception("no answer to a change of the cart")
+        raise HTTPException(status_code=502, detail={"error": CHANGE_IS_OPEN}) from exc
+    try:
+        return await parse_cart_response(client)
+    except Exception as exc:
+        log.exception("the cart after a change is unreadable")
+        raise HTTPException(status_code=502, detail={"error": CHANGED_BUT_UNREAD}) from exc
+
+
 @router.get("/cart", response_model=CartResponse)
 async def get_cart(
-    client: PicnicClientProtocol = Depends(get_picnic_client),
+    client: PicnicClientProtocol = Depends(page_picnic),
     _: None = Depends(_require_enabled),
 ):
     return await parse_cart_response(client)
@@ -356,37 +393,34 @@ async def get_cart(
 @router.post("/cart/add", response_model=CartResponse)
 async def cart_add(
     body: CartModifyRequest,
-    client: PicnicClientProtocol = Depends(get_picnic_client),
+    client: PicnicClientProtocol = Depends(page_picnic),
     _: None = Depends(_require_enabled),
 ):
-    await client.add_product(body.picnic_id, count=body.count)
-    return await parse_cart_response(client)
+    return await _changed_cart(client, client.add_product(body.picnic_id, count=body.count))
 
 
 @router.post("/cart/remove", response_model=CartResponse)
 async def cart_remove(
     body: CartModifyRequest,
-    client: PicnicClientProtocol = Depends(get_picnic_client),
+    client: PicnicClientProtocol = Depends(page_picnic),
     _: None = Depends(_require_enabled),
 ):
-    await client.remove_product(body.picnic_id, count=body.count)
-    return await parse_cart_response(client)
+    return await _changed_cart(client, client.remove_product(body.picnic_id, count=body.count))
 
 
 @router.post("/cart/clear", response_model=CartResponse)
 async def cart_clear(
-    client: PicnicClientProtocol = Depends(get_picnic_client),
+    client: PicnicClientProtocol = Depends(page_picnic),
     _: None = Depends(_require_enabled),
 ):
-    await client.clear_cart()
-    return await parse_cart_response(client)
+    return await _changed_cart(client, client.clear_cart())
 
 
 # ── Delivery slots / checkout ───────────────────────────────────────────────────
 
 @router.get("/cart/delivery-slots", response_model=DeliverySlotsResponse)
 async def get_delivery_slots(
-    client: PicnicClientProtocol = Depends(get_picnic_client),
+    client: PicnicClientProtocol = Depends(page_picnic),
     _: None = Depends(_require_enabled),
 ):
     return await parse_delivery_slots(client)
@@ -395,22 +429,25 @@ async def get_delivery_slots(
 @router.post("/cart/slot", response_model=CartResponse)
 async def set_slot(
     body: SetSlotRequest,
-    client: PicnicClientProtocol = Depends(get_picnic_client),
+    client: PicnicClientProtocol = Depends(page_picnic),
     _: None = Depends(_require_enabled),
 ):
-    await client.set_delivery_slot(body.slot_id)
-    return await parse_cart_response(client)
+    # It counts as a change: Picnic answers with a cart of its own making.
+    return await _changed_cart(client, client.set_delivery_slot(body.slot_id))
 
 
 @router.post("/cart/checkout", response_model=OrderPlacedResult)
 async def checkout(
-    client: PicnicClientProtocol = Depends(get_picnic_client),
+    client: PacedPicnic = Depends(page_picnic),
     _: None = Depends(_require_enabled),
 ):
     try:
-        return await place_order(client)
+        # Not while the cart is being filled: half of it would be ordered, the rest left over.
+        with claim_cart("checkout"), plan_ops.changing_cart():  # an order empties it
+            async with client.one_slot("checkout") as picnic:
+                return await place_order(picnic)
     except PicnicCheckoutError as e:
-        # MOV not met / 3DS required / still processing → actionable client error.
+        # MOV not met / 3DS required / refused by Picnic → actionable client error.
         # The message is already user-facing German; surface it via "error" so the
         # frontend's request() shows it directly.
         raise HTTPException(status_code=409, detail={"error": str(e)})
@@ -422,7 +459,7 @@ async def checkout(
 
 @router.get("/orders/pending", response_model=PendingOrdersResponse)
 async def get_pending_orders(
-    client: PicnicClientProtocol = Depends(get_picnic_client),
+    client: PicnicClientProtocol = Depends(page_picnic),
     _: None = Depends(_require_enabled),
 ):
     try:
@@ -439,7 +476,7 @@ async def get_pending_orders(
 @router.get("/orders/recent", response_model=RecentOrdersResponse)
 async def get_recent_orders(
     completed: int = Query(2, ge=0, le=5, description="How many delivered orders to include"),
-    client: PicnicClientProtocol = Depends(get_picnic_client),
+    client: PicnicClientProtocol = Depends(page_picnic),
     _: None = Depends(_require_enabled),
 ):
     """Upcoming deliveries with slot and live ETA, then the last delivered ones (for voice assistants)."""
@@ -455,7 +492,7 @@ async def get_recent_orders(
 
 @router.get("/offers", response_model=OffersResponse)
 async def get_current_offers(
-    client: PicnicClientProtocol = Depends(get_picnic_client),
+    client: PicnicClientProtocol = Depends(page_picnic),
     _: None = Depends(_require_enabled),
 ):
     try:
@@ -477,7 +514,7 @@ async def get_current_offers(
 async def get_product_detail(
     picnic_id: str,
     db: AsyncSession = Depends(get_db),
-    client: PicnicClientProtocol = Depends(get_picnic_client),
+    client: PicnicClientProtocol = Depends(page_picnic),
     _: None = Depends(_require_enabled),
 ):
     from app.models.inventory import InventoryItem

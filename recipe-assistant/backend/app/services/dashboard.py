@@ -23,6 +23,7 @@ from app.schemas.dashboard import (
     ProductHistoryEntry,
     ProductStats,
 )
+from app.services.inventory_ops import logged_quantities
 
 CONSUME_ACTIONS = ("remove", "scan-out")
 
@@ -105,6 +106,10 @@ async def get_low_stock(db: AsyncSession) -> list[LowStockItem]:
     ]
 
 
+#: Several units taken out in one act share a timestamp; only the id says which came last.
+_NEWEST_FIRST = (InventoryLog.timestamp.desc(), InventoryLog.id.desc())
+
+
 async def get_recent_activity(
     db: AsyncSession, limit: int = 15
 ) -> list[ActivityEntry]:
@@ -117,7 +122,7 @@ async def get_recent_activity(
             InventoryItem.name,
         )
         .outerjoin(InventoryItem, InventoryLog.barcode == InventoryItem.barcode)
-        .order_by(InventoryLog.timestamp.desc())
+        .order_by(*_NEWEST_FIRST)
         .limit(limit)
     )
     rows = (await db.execute(query)).all()
@@ -358,29 +363,11 @@ async def get_storage_location_counts(
     ]
 
 
-def _parse_quantity_after(details: str | None) -> int | None:
-    """Parse the target quantity from details like 'quantity: 5 -> 3' or 'qty->4, cart delta=3'."""
-    if not details:
-        return None
-    # "quantity: X → Y"
-    m = re.search(r"→\s*(\d+)", details)
-    if m:
-        return int(m.group(1))
-    # "qty→N"
-    m = re.search(r"qty→(\d+)", details)
-    if m:
-        return int(m.group(1))
-    return None
-
-
-def _parse_quantity_before(details: str | None) -> int | None:
-    """Parse the source quantity from details like 'quantity: 5 → 3'."""
-    if not details:
-        return None
-    m = re.search(r"quantity:\s*(\d+)\s*→", details)
-    if m:
-        return int(m.group(1))
-    return None
+def _stock_after(entry: InventoryLog) -> int | None:
+    """What was left after `entry`; None when it doesn't say, or says less than
+    nothing (the scan page used to count an empty row down to -1)."""
+    _, after = logged_quantities(entry)
+    return after if after is not None and after >= 0 else None
 
 
 async def get_product_detail(
@@ -412,7 +399,7 @@ async def get_product_detail(
             InventoryLog.barcode == barcode,
             InventoryLog.timestamp < since,
         )
-        .order_by(InventoryLog.timestamp.desc())
+        .order_by(*_NEWEST_FIRST)
         .limit(1)
     )
     pre_log = (await db.execute(pre_log_q)).scalars().first()
@@ -424,23 +411,18 @@ async def get_product_detail(
             InventoryLog.barcode == barcode,
             InventoryLog.timestamp >= since,
         )
-        .order_by(InventoryLog.timestamp)
+        .order_by(InventoryLog.timestamp, InventoryLog.id)
     )
     logs = (await db.execute(logs_q)).scalars().all()
+    stock = [(log, after) for log in logs if (after := _stock_after(log)) is not None]
 
     # Build history: one data point per day (end-of-day quantity).
     # Multiple events on the same day collapse into the last known quantity.
     daily_qty: dict[str, tuple[str, int, str]] = {}  # date -> (iso_ts, qty, action)
-    for log in logs:
-        qty_after = _parse_quantity_after(log.details)
-        if log.details == "removed last item":
-            qty_after = 0
-        if log.details == "new item":
-            qty_after = 1
-        if qty_after is not None:
-            day = log.timestamp.strftime("%Y-%m-%d")
-            # Keep latest entry per day (logs are ordered by timestamp)
-            daily_qty[day] = (log.timestamp.isoformat(), qty_after, log.action)
+    for log, qty_after in stock:
+        day = log.timestamp.strftime("%Y-%m-%d")
+        # Keep latest entry per day (logs are ordered by timestamp)
+        daily_qty[day] = (log.timestamp.isoformat(), qty_after, log.action)
 
     history = [
         ProductHistoryEntry(timestamp=ts, quantity_after=qty, action=act)
@@ -452,29 +434,15 @@ async def get_product_detail(
     # so the rate reflects actual usage, not net change.
     all_qty = []
 
-    # Seed with starting quantity (before the first change in range).
-    # Try the last log before the range first, then fall back to parsing
-    # the "before" value from the first log's details (e.g. "quantity: 6 → 5" → 6).
-    start_qty_val = None
-    if pre_log:
-        start_qty_val = _parse_quantity_after(pre_log.details)
-        if pre_log.details == "removed last item":
-            start_qty_val = 0
-        if pre_log.details == "new item":
-            start_qty_val = 1
-    elif logs:
-        start_qty_val = _parse_quantity_before(logs[0].details)
+    # Seed with starting quantity (before the first change in range). The last
+    # log before the range says it; if there is none, or it is about something
+    # else, the first one in the range that knows a quantity.
+    start_qty_val = _stock_after(pre_log) if pre_log else None
+    if start_qty_val is None and stock:
+        start_qty_val, _ = logged_quantities(stock[0][0])
     if start_qty_val is not None:
         all_qty.append(start_qty_val)
-
-    for log in logs:
-        qty_after = _parse_quantity_after(log.details)
-        if log.details == "removed last item":
-            qty_after = 0
-        if log.details == "new item":
-            qty_after = 1
-        if qty_after is not None:
-            all_qty.append(qty_after)
+    all_qty.extend(after for _, after in stock)
 
     consumed = 0
     for i in range(1, len(all_qty)):

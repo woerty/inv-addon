@@ -16,6 +16,7 @@ from app.services.picnic.import_flow import (
     _flatten_delivery_items,
     _parse_delivery_time,
 )
+from app.services.picnic.pacing import NoSlot
 
 log = logging.getLogger(__name__)
 
@@ -46,6 +47,19 @@ def _field(key: str, sub: str, summary: dict, detail: dict) -> datetime | None:
     return None
 
 
+def delivery_times(summary: dict, detail: dict) -> dict[str, datetime | None]:
+    """The time fields of a PendingOrder: the booked window, Picnic's live
+    arrival estimate, and when the driver came (completed deliveries only)."""
+    completed = (summary.get("status") or "").upper() == "COMPLETED"
+    return {
+        "slot_start": _field("slot", "window_start", summary, detail),
+        "slot_end": _field("slot", "window_end", summary, detail),
+        "eta_start": _field("eta2", "start", summary, detail),
+        "eta_end": _field("eta2", "end", summary, detail),
+        "delivered_at": _field("delivery_time", "start", summary, detail) if completed else None,
+    }
+
+
 def _slot_sort_key(summary: dict) -> str:
     return (summary.get("slot") or {}).get("window_start") or summary.get("creation_time") or ""
 
@@ -71,10 +85,14 @@ async def parse_pending_orders(
 async def parse_recent_orders(
     client: PicnicClientProtocol,
     completed: int = 2,
+    *,
+    keep_unread: bool = False,
 ) -> RecentOrdersResponse:
     """Upcoming deliveries (soonest first), then the newest `completed` delivered ones.
 
     Cancelled deliveries are left out. One get_delivery call per order returned.
+    An order Picnic gives no details of is left out as well, or with `keep_unread`
+    returned with `details_read` False.
     """
     summaries = await client.get_deliveries()
     pending = sorted((s for s in summaries if _is_pending(s)), key=_slot_sort_key)
@@ -83,10 +101,14 @@ async def parse_recent_orders(
         key=_slot_sort_key,
         reverse=True,
     )[:completed]
-    return RecentOrdersResponse(orders=await _build_orders(client, pending + delivered))
+    return RecentOrdersResponse(
+        orders=await _build_orders(client, pending + delivered, keep_unread=keep_unread)
+    )
 
 
-async def _build_orders(client: PicnicClientProtocol, summaries: list[dict]) -> list[PendingOrder]:
+async def _build_orders(
+    client: PicnicClientProtocol, summaries: list[dict], *, keep_unread: bool = False
+) -> list[PendingOrder]:
     orders: list[PendingOrder] = []
     for summary in summaries:
         # Picnic's /deliveries/summary returns "delivery_id" (fall back to "id"
@@ -97,8 +119,15 @@ async def _build_orders(client: PicnicClientProtocol, summaries: list[dict]) -> 
             continue
         try:
             detail = await client.get_delivery(delivery_id)
+        except NoSlot:
+            raise  # nobody waits for the rest either, and half of the orders is no answer
         except Exception:
             log.warning("Failed to fetch delivery %s, skipping", delivery_id)
+            if keep_unread:
+                orders.append(PendingOrder(
+                    delivery_id=delivery_id, status=summary.get("status", "UNKNOWN"), total_items=0,
+                    items=[], details_read=False, **delivery_times(summary, {}),
+                ))
             continue
 
         flat_items = _flatten_delivery_items(detail)
@@ -144,13 +173,7 @@ async def _build_orders(client: PicnicClientProtocol, summaries: list[dict]) -> 
                 total_items=sum(i.quantity for i in items),
                 total_price_cents=total_price_cents,
                 items=items,
-                slot_start=_field("slot", "window_start", summary, detail),
-                slot_end=_field("slot", "window_end", summary, detail),
-                eta_start=_field("eta2", "start", summary, detail),
-                eta_end=_field("eta2", "end", summary, detail),
-                delivered_at=_field("delivery_time", "start", summary, detail)
-                if summary.get("status", "").upper() == "COMPLETED"
-                else None,
+                **delivery_times(summary, detail),
             )
         )
     return orders

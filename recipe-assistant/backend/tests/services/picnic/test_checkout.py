@@ -1,9 +1,21 @@
+import socket
+
 import pytest
+import requests
+from python_picnic_api2.exceptions import PicnicAPIError as NoJson
+from python_picnic_api2.session import PicnicAuthError
+from urllib3.exceptions import MaxRetryError, NameResolutionError
 
 from app.services.picnic.checkout import (
     PicnicCheckoutError,
     parse_delivery_slots,
     place_order,
+)
+from app.services.picnic.client import (
+    PicnicAPIError,
+    PicnicClient,
+    PicnicNotConfigured,
+    PicnicReauthRequired,
 )
 from tests.fixtures.picnic.fake_client import FakePicnicClient
 
@@ -168,3 +180,229 @@ async def test_place_order_failed_status_raises():
 
     with pytest.raises(PicnicCheckoutError):
         await place_order(client, sleep=_no_sleep)
+
+
+# ── Answers that never came ───────────────────────────────────────────
+
+LOST = [
+    requests.ReadTimeout("Read timed out."),
+    requests.ConnectionError("Connection aborted."),
+    NoJson("Picnic API returned a non-JSON response (HTTP 504)", status_code=504, body="Gateway Timeout"),
+]
+
+
+def _refused() -> requests.ConnectionError:
+    """The real thing, from a port of this machine nobody listens on."""
+    with socket.socket() as free:
+        free.bind(("127.0.0.1", 0))
+        port = free.getsockname()[1]
+    with pytest.raises(requests.ConnectionError) as refused:
+        requests.post(f"http://127.0.0.1:{port}/", timeout=5)
+    return refused.value
+
+
+#: What `requests` raises when no connection came about: nothing was sent.
+NEVER_ASKED = {
+    "connect timeout": lambda: requests.ConnectTimeout("Connection to picnic.app timed out."),
+    "refused": _refused,
+    "no such host": lambda: requests.ConnectionError(MaxRetryError(
+        None, "/", NameResolutionError("picnic.app", None, socket.gaierror(-2, "Name or service not known")))),
+}
+
+
+def _ready_to_pay() -> FakePicnicClient:
+    client = FakePicnicClient()
+    client.cart = {"mts": 1}
+    client.checkout_start_results = [{"order_id": "ord-7", "total_price": 5000}]
+    return client
+
+
+def _failing(client: FakePicnicClient, method: str, failure: Exception) -> list[str]:
+    """`method` raises `failure`; the order ids it was called with."""
+    calls: list[str] = []
+
+    async def fails(order_id: str) -> dict:
+        calls.append(order_id)
+        raise failure
+
+    setattr(client, method, fails)
+    return calls
+
+
+@pytest.mark.parametrize("failure", LOST, ids=lambda e: type(e).__name__)
+async def test_place_order_without_an_answer_to_the_payment_is_processing(failure):
+    """The order may exist: an error would invite ordering it again."""
+    client = _ready_to_pay()
+    payments = _failing(client, "initiate_payment", failure)
+
+    result = await place_order(client, sleep=_no_sleep)
+
+    assert (result.order_id, result.status, result.total_price_cents) == ("ord-7", "PROCESSING", 5000)
+    assert payments == ["ord-7"]                              # never paid twice
+
+
+@pytest.mark.parametrize("failure", NEVER_ASKED.values(), ids=NEVER_ASKED)
+async def test_place_order_that_never_reached_picnic_with_the_payment_raises(failure):
+    """Nothing was sent, so nothing was ordered: that outcome is known too."""
+    error = failure()
+    client = _ready_to_pay()
+    payments = _failing(client, "initiate_payment", error)
+
+    with pytest.raises(type(error)) as raised:
+        await place_order(client, sleep=_no_sleep)
+
+    assert raised.value is error
+    assert payments == ["ord-7"]
+
+
+@pytest.mark.parametrize("failure", NEVER_ASKED.values(), ids=NEVER_ASKED)
+async def test_place_order_that_never_reached_picnic_for_the_status_is_processing(failure):
+    """By then the payment is accepted: it is the poll that wasn't sent."""
+    client = _ready_to_pay()
+    _failing(client, "get_checkout_status", failure())
+
+    assert (await place_order(client, sleep=_no_sleep)).status == "PROCESSING"
+
+
+@pytest.mark.parametrize("refusal", [
+    NoJson("(HTTP 403)", status_code=403, body="Forbidden"), NoJson("(HTTP 429)", status_code=429, body=""),
+    PicnicAuthError("Picnic authentication error"), PicnicReauthRequired("2FA"), PicnicNotConfigured("not set")],
+    ids=str)
+async def test_place_order_with_a_refused_payment_raises(refusal):
+    """Picnic said no, or there is no login to ask with: that outcome is known."""
+    client = _ready_to_pay()
+    _failing(client, "initiate_payment", refusal)
+
+    with pytest.raises(type(refusal)) as raised:
+        await place_order(client, sleep=_no_sleep)
+
+    assert raised.value is refusal
+
+
+@pytest.mark.parametrize("error, message", [
+    ({"code": "PAYMENT_REFUSED", "message": "Zahlung abgelehnt"}, "Zahlung abgelehnt"),
+    ({"code": "PAYMENT_REFUSED"}, "Checkout fehlgeschlagen"),
+])
+async def test_place_order_with_an_error_code_for_the_payment_says_so_at_once(error, message):
+    client = _ready_to_pay()
+    client.initiate_payment_result = {"error": error}
+    polls = _failing(client, "get_checkout_status", AssertionError("nothing to wait for"))
+
+    with pytest.raises(PicnicCheckoutError) as raised:
+        await place_order(client, sleep=_no_sleep)
+
+    assert (str(raised.value), polls) == (message, [])
+
+
+START, PAY = "/cart/checkout/start", "/cart/checkout/initiate_payment"
+STATUS = "/cart/checkout/order/ord-7/status"
+#: Answers nobody can read, as the far end sends them: (HTTP status, body).
+UNREADABLE = {
+    "200 empty": (200, ""), "204": (204, ""), "200 HTML": (200, "<html>Einen Moment bitte</html>"),
+    "null": (200, "null"), "list": (200, "[]"), "string": (200, '""'), "number": (200, "7"),
+    "null error": (200, '{"error": null}'),
+}
+
+
+@pytest.mark.parametrize("page", UNREADABLE.values(), ids=UNREADABLE)
+async def test_place_order_with_an_unreadable_answer_to_the_payment_is_processing(picnic_wire, page):
+    """The payment went out, and that is no refusal: the order may exist."""
+    picnic_wire.answers = {START: {"order_id": "ord-7", "total_price": 5000}}
+    picnic_wire.pages = {PAY: page}
+
+    result = await place_order(PicnicClient(), sleep=_no_sleep)
+
+    assert (result.order_id, result.status, result.total_price_cents) == ("ord-7", "PROCESSING", 5000)
+    assert picnic_wire.paths == ["/cart", START, PAY]
+
+
+@pytest.mark.parametrize("page", [*UNREADABLE.values(), (200, '{"checkout_status": 7}')], ids=[*UNREADABLE, "no text"])
+async def test_place_order_with_an_unreadable_status_is_processing(picnic_wire, page):
+    picnic_wire.answers = {START: {"order_id": "ord-7", "total_price": 5000}}
+    picnic_wire.pages = {STATUS: page}
+
+    result = await place_order(PicnicClient(), max_attempts=2, sleep=_no_sleep)
+
+    assert (result.order_id, result.status, result.total_price_cents) == ("ord-7", "PROCESSING", 5000)
+    assert picnic_wire.paths.count(PAY) == 1
+
+
+@pytest.mark.parametrize("failure", [
+    *LOST, NoJson("(HTTP 403)", status_code=403, body="Forbidden"), PicnicReauthRequired("2FA")],
+    ids=lambda e: type(e).__name__)
+async def test_place_order_with_a_failed_status_poll_is_processing(failure):
+    """The payment was accepted; why the poll failed changes nothing about that."""
+    client = _ready_to_pay()
+    polls = _failing(client, "get_checkout_status", failure)
+
+    result = await place_order(client, sleep=_no_sleep)
+
+    assert (result.order_id, result.status, result.total_price_cents) == ("ord-7", "PROCESSING", 5000)
+    assert polls == ["ord-7"]                                 # don't keep knocking
+
+
+# ── Refusals in JSON, whose HTTP status the library drops ─────────────
+
+FORBIDDEN = '{"message": "Forbidden"}'
+MOV = '{"error": {"code": "MINIMUM_ORDER_VALUE", "message": "Mindestbestellwert nicht erreicht"}}'
+
+
+def _order(picnic_wire, **pages: tuple[int, str]) -> None:
+    picnic_wire.answers = {START: {"order_id": "ord-7", "total_price": 5000}}
+    picnic_wire.pages = {{"start": START, "pay": PAY, "status": STATUS}[k]: v for k, v in pages.items()}
+
+
+@pytest.mark.parametrize("status", [403, 429, 500])
+async def test_a_json_block_at_the_start_never_gets_to_the_payment(picnic_wire, status):
+    _order(picnic_wire, start=(status, FORBIDDEN))
+    with pytest.raises(PicnicAPIError, match="Forbidden") as raised:
+        await place_order(PicnicClient(), sleep=_no_sleep)
+    assert raised.value.status_code == status
+    assert picnic_wire.paths == ["/cart", START]
+
+
+@pytest.mark.parametrize("status", [200, 400, 422])
+async def test_picnics_own_words_reach_the_household_whatever_the_status(picnic_wire, status):
+    _order(picnic_wire, start=(status, MOV))
+    with pytest.raises(PicnicCheckoutError, match="Mindestbestellwert"):
+        await place_order(PicnicClient(), sleep=_no_sleep)
+
+    _order(picnic_wire, pay=(status, MOV))
+    with pytest.raises(PicnicCheckoutError, match="Mindestbestellwert"):
+        await place_order(PicnicClient(), sleep=_no_sleep)
+    assert picnic_wire.paths.count(PAY) == 1
+
+
+@pytest.mark.parametrize("body", [
+    '{"resolve_key": "age_verified"}', '{"error": {"resolve_key": "age_verified", "message": "Alter bestätigen"}}'])
+async def test_a_resolve_key_is_followed_whatever_the_status(picnic_wire, body):
+    _order(picnic_wire, start=(409, body))
+    with pytest.raises(PicnicCheckoutError):
+        await place_order(PicnicClient(), sleep=_no_sleep)
+    assert picnic_wire.paths == ["/cart", START, START]
+
+
+@pytest.mark.parametrize("status", [403, 429])
+async def test_a_payment_refused_in_json_is_a_sure_refusal(picnic_wire, status):
+    _order(picnic_wire, pay=(status, FORBIDDEN))
+    with pytest.raises(PicnicAPIError, match="Forbidden"):
+        await place_order(PicnicClient(), sleep=_no_sleep)
+    assert picnic_wire.paths == ["/cart", START, PAY]
+
+
+@pytest.mark.parametrize("body", [FORBIDDEN, "{}", '{"error": {"code": "INTERNAL", "message": "oops"}}'])
+async def test_a_payment_that_ends_in_a_json_500_is_processing(picnic_wire, body):
+    """It may have gone through all the same, and is never sent again."""
+    _order(picnic_wire, pay=(500, body))
+    result = await place_order(PicnicClient(), sleep=_no_sleep)
+    assert (result.order_id, result.status, result.total_price_cents) == ("ord-7", "PROCESSING", 5000)
+    assert picnic_wire.paths == ["/cart", START, PAY]
+
+
+@pytest.mark.parametrize("status, polls", [(403, 1), (429, 1), (500, 1), (404, 3)])
+async def test_a_status_refused_in_json_is_processing(picnic_wire, status, polls):
+    """A block ends the polling; "not known yet" doesn't."""
+    _order(picnic_wire, status=(status, FORBIDDEN))
+    result = await place_order(PicnicClient(), max_attempts=3, sleep=_no_sleep)
+    assert (result.order_id, result.status) == ("ord-7", "PROCESSING")
+    assert picnic_wire.paths == ["/cart", START, PAY, *[STATUS] * polls]

@@ -2,11 +2,11 @@ from __future__ import annotations
 
 import hmac
 from datetime import date
-from typing import Any
 
 from fastapi import APIRouter, Depends, Header, HTTPException, UploadFile
 from fastapi.responses import JSONResponse, Response
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -14,7 +14,6 @@ from app.config import Settings, get_settings
 from app.database import get_db
 from app.models.inventory import InventoryItem, StorageLocation
 from app.models.person import Person
-from app.models.picnic import PicnicProduct
 from app.schemas.inventory import (
     BarcodeAddRequest,
     BarcodeRemoveRequest,
@@ -26,18 +25,25 @@ from app.schemas.inventory import (
 )
 from app.services.barcode import lookup_barcode
 from app.services.barcode_sheet import render_barcode_sheet
-from app.services.custom_products import is_custom_barcode, make_custom_barcode
-from app.services.inventory_ops import apply_decrement as _apply_decrement
-from app.services.inventory_ops import log_action as _log_action
-from app.services.inventory_ops import scan_out_one
-from app.services.picnic.catalog import (
-    PicnicProductData,
-    image_urls_by_ean,
-    picnic_image_url,
-    upsert_product,
+from app.services.custom_products import is_custom_barcode
+from app.services.groomer import runner
+from app.services.image_backfill import ImageBackfill, get_image_backfill
+from app.services.inventory_ops import (
+    LocationNotFound,
+    ScanInResult,
+    UnknownCustomProduct,
+    create_custom,
+    item_for_update,
+    scan_out_one,
 )
+from app.services.inventory_ops import apply_decrement as _apply_decrement
+from app.services.inventory_ops import delete_item as book_delete
+from app.services.inventory_ops import log_action as _log_action
+from app.services.inventory_ops import scan_in as book_scan_in
+from app.services.picnic.catalog import image_urls_by_ean
 from app.services.picnic.client import PicnicClientProtocol, get_picnic_client
-from app.services.restock import check_and_enqueue
+from app.services.picnic.pacing import page_picnic
+from app.services.restock_queue import RestockQueue, get_api_queue
 
 router = APIRouter()
 
@@ -45,7 +51,7 @@ router = APIRouter()
 async def _opt_picnic_client() -> PicnicClientProtocol | None:
     """Return the Picnic client if configured, None otherwise."""
     try:
-        return get_picnic_client()
+        return page_picnic(get_picnic_client())
     except Exception:
         return None
 
@@ -133,12 +139,14 @@ async def relookup_barcode(barcode: str, db: AsyncSession = Depends(get_db)):
     old_name = item.name
     item.name = product["name"]
     item.category = product["category"]
+    item.groomed_at = None  # raw database values: the groomer sorts the row in again
     if product.get("image_url") and not item.image_url:
         item.image_url = product["image_url"]
     await _log_action(
         db, barcode, "update", f"re-lookup: {old_name} → {product['name']}", name=item.name
     )
     await db.commit()
+    runner.request_run("relookup")
     return {"message": f'Aktualisiert: "{product["name"]}"', "updated": True}
 
 
@@ -146,148 +154,44 @@ async def relookup_barcode(barcode: str, db: AsyncSession = Depends(get_db)):
 async def relookup_all_unknown(db: AsyncSession = Depends(get_db)):
     """Re-lookup all items named 'Unbekanntes Produkt'."""
     result = await db.execute(
-        select(InventoryItem).where(InventoryItem.name == "Unbekanntes Produkt")
+        select(InventoryItem.barcode).where(InventoryItem.name == "Unbekanntes Produkt")
     )
-    items = result.scalars().all()
-    if not items:
+    barcodes = result.scalars().all()
+    if not barcodes:
         return {"message": "Keine unbekannten Produkte gefunden.", "updated": 0}
 
     updated = 0
-    for item in items:
-        product = await lookup_barcode(item.barcode)
-        if product["name"] != "Unbekanntes Produkt":
+    for barcode in barcodes:
+        product = await lookup_barcode(barcode)
+        if product["name"] == "Unbekanntes Produkt":
+            continue
+        item = await item_for_update(db, barcode)
+        # Not when it is gone, or a person has named it while the databases were asked.
+        if item is not None and item.name == "Unbekanntes Produkt":
             item.name = product["name"]
             item.category = product["category"]
+            item.groomed_at = None  # raw database values: the groomer sorts the row in again
             if product.get("image_url") and not item.image_url:
                 item.image_url = product["image_url"]
             updated += 1
+        await db.commit()  # lets go of the row before the next lookup
 
-    await db.commit()
-    return {"message": f"{updated} von {len(items)} Produkten aktualisiert.", "updated": updated}
-
-
-async def _picnic_search_image(
-    picnic: PicnicClientProtocol,
-    picnic_id: str,
-    name: str,
-) -> dict[str, Any] | None:
-    """Search Picnic by name, find the item matching picnic_id, return its details."""
-    try:
-        search_results = await picnic.search(name[:40])
-    except Exception:
-        return None
-    for group in search_results:
-        for sr in group.get("items", []):
-            if sr.get("id") == picnic_id:
-                return sr
-    return None
+    if updated:
+        runner.request_run("relookup")
+    return {"message": f"{updated} von {len(barcodes)} Produkten aktualisiert.", "updated": updated}
 
 
 @router.post("/backfill-images")
 async def backfill_images(
-    db: AsyncSession = Depends(get_db),
     picnic: PicnicClientProtocol | None = Depends(_opt_picnic_client),
+    backfill: ImageBackfill = Depends(get_image_backfill),
 ):
-    """Fetch images for inventory items + tracked products without images.
+    """Fetch images for inventory items + catalog products without images, in the
+    background: Picnic first, OFF/UPCitemdb for what it does not know.
 
-    Priority: Picnic GTIN lookup → Picnic search → OFF/UPCitemdb.
-    Also backfills picnic_products.image_id for tracked products.
+    Answers within seconds how far that is; see app.services.image_backfill.
     """
-    try:
-        result = await db.execute(select(InventoryItem))
-    except Exception:
-        return {"message": "Bitte Addon neu starten um die Datenbank zu aktualisieren.", "updated": 0}
-
-    all_items = result.scalars().all()
-
-    diag: dict[str, int] = {
-        "inv_total": len(all_items), "inv_updated": 0,
-        "gtin_hit": 0, "gtin_miss": 0, "gtin_err": 0,
-        "search_match": 0, "search_no_match": 0,
-        "off_hit": 0, "off_miss": 0,
-        "tracked_total": 0, "tracked_updated": 0,
-    }
-
-    # --- Pass 1: All inventory items — try Picnic first, OFF only as fallback ---
-    for item in all_items:
-        try:
-            # Always try Picnic (even if item already has an image — Picnic wins).
-            if picnic is not None:
-                try:
-                    article = await picnic.get_article_by_gtin(item.barcode)
-                except Exception:
-                    diag["gtin_err"] += 1
-                    article = None
-
-                if article and article.get("id"):
-                    diag["gtin_hit"] += 1
-                    sr = await _picnic_search_image(picnic, article["id"], article.get("name", item.name))
-                    image_id = sr.get("image_id") if sr else None
-
-                    if image_id:
-                        diag["search_match"] += 1
-                    else:
-                        diag["search_no_match"] += 1
-
-                    await upsert_product(db, PicnicProductData(
-                        picnic_id=article["id"], ean=item.barcode,
-                        name=article.get("name", item.name),
-                        unit_quantity=sr.get("unit_quantity") if sr else None,
-                        image_id=image_id,
-                        last_price_cents=sr.get("display_price") if sr else None,
-                    ))
-                    if image_id:
-                        picnic_url = picnic_image_url(image_id)
-                        if item.image_url != picnic_url:
-                            item.image_url = picnic_url
-                            diag["inv_updated"] += 1
-                        continue
-                else:
-                    diag["gtin_miss"] += 1
-
-            # OFF fallback — only if no image yet.
-            if not item.image_url:
-                product = await lookup_barcode(item.barcode)
-                if product.get("image_url"):
-                    item.image_url = product["image_url"]
-                    diag["off_hit"] += 1
-                    diag["inv_updated"] += 1
-                else:
-                    diag["off_miss"] += 1
-        except Exception:
-            continue
-
-    # --- Pass 2: picnic_products rows without image_id (covers tracked products) ---
-    if picnic is not None:
-        pp_rows = (
-            await db.execute(
-                select(PicnicProduct)
-                .where(PicnicProduct.image_id.is_(None))
-                .where(PicnicProduct.picnic_id.isnot(None))
-            )
-        ).scalars().all()
-        diag["tracked_total"] = len(pp_rows)
-
-        for pp in pp_rows:
-            try:
-                sr = await _picnic_search_image(picnic, pp.picnic_id, pp.name)
-                if sr and sr.get("image_id"):
-                    pp.image_id = sr["image_id"]
-                    if sr.get("unit_quantity"):
-                        pp.unit_quantity = sr["unit_quantity"]
-                    if sr.get("display_price"):
-                        pp.last_price_cents = sr["display_price"]
-                    diag["tracked_updated"] += 1
-            except Exception:
-                continue
-
-    await db.commit()
-    total_updated = diag["inv_updated"] + diag["tracked_updated"]
-    return {
-        "message": f"{total_updated} Bilder aktualisiert (Inventar: {diag['inv_updated']}, Picnic-Produkte: {diag['tracked_updated']}).",
-        "updated": total_updated,
-        "diagnostics": diag,
-    }
+    return await backfill.press(picnic)
 
 
 @router.post("/custom", status_code=201, response_model=InventoryItemResponse)
@@ -295,30 +199,21 @@ async def create_custom_product(
     req: CustomProductCreate,
     db: AsyncSession = Depends(get_db),
 ):
-    """Create a user-defined product with an auto-assigned EIGEN- barcode.
-
-    No external barcode lookup: name/category come straight from the user.
-    """
-    barcode = make_custom_barcode()
-    location_id = await _resolve_storage_location(db, req.storage_location)
-    item = InventoryItem(
-        barcode=barcode,
+    """Create a user-defined product with an auto-assigned EIGEN- barcode."""
+    item = await create_custom(
+        db,
         name=req.name,
         quantity=req.quantity,
-        category=req.category or "Eigene Produkte",
-        storage_location_id=location_id,
-    )
-    db.add(item)
-    await _log_action(
-        db, barcode, "create-custom", f"name: {req.name}",
-        name=req.name, before=0, after=req.quantity,
+        category=req.category,
+        location_id=await _resolve_storage_location(db, req.storage_location),
     )
     await db.commit()
+    runner.request_run("custom")
 
     result = await db.execute(
         select(InventoryItem)
         .options(selectinload(InventoryItem.storage_location))
-        .where(InventoryItem.barcode == barcode)
+        .where(InventoryItem.barcode == item.barcode)
     )
     return result.scalar_one()
 
@@ -328,16 +223,23 @@ async def add_item_by_barcode(
     req: BarcodeAddRequest,
     db: AsyncSession = Depends(get_db),
 ):
-    result = await db.execute(
-        select(InventoryItem).where(InventoryItem.barcode == req.barcode)
-    )
-    existing = result.scalar_one_or_none()
+    try:
+        return await _add_one(db, req)
+    except IntegrityError:
+        # The scanner or an app has just added the same new product.
+        await db.rollback()
+        return await _add_one(db, req)
+
+
+async def _add_one(db: AsyncSession, req: BarcodeAddRequest) -> dict[str, str]:
+    existing = await item_for_update(db, req.barcode)
 
     if existing:
-        existing.quantity += 1
+        before = max(existing.quantity, 0)  # as in inventory_ops.scan_in
+        existing.quantity = before + 1
         await _log_action(
-            db, req.barcode, "add", f"quantity: {existing.quantity - 1} → {existing.quantity}",
-            name=existing.name, before=existing.quantity - 1, after=existing.quantity,
+            db, req.barcode, "add", f"quantity: {before} → {existing.quantity}",
+            name=existing.name, before=before, after=existing.quantity,
         )
         await db.commit()
         return {"message": f'Produkt "{existing.name}" existierte bereits. Menge um 1 erhöht.'}
@@ -363,6 +265,7 @@ async def add_item_by_barcode(
     db.add(item)
     await _log_action(db, req.barcode, "add", name=item.name, before=0, after=1)
     await db.commit()
+    runner.request_run("barcode")
     return {"message": f'Artikel "{product["name"]}" hinzugefügt!'}
 
 
@@ -370,13 +273,17 @@ async def add_item_by_barcode(
 async def remove_item_by_barcode(
     req: BarcodeRemoveRequest,
     db: AsyncSession = Depends(get_db),
+    restock: RestockQueue = Depends(get_api_queue),
 ):
-    result = await db.execute(
-        select(InventoryItem).where(InventoryItem.barcode == req.barcode)
-    )
-    item = result.scalar_one_or_none()
+    item = await item_for_update(db, req.barcode)
     if not item:
         raise HTTPException(status_code=404, detail=f"Kein Artikel mit Barcode {req.barcode} gefunden")
+
+    if item.quantity <= 0:  # a kept row stops at 0, as in inventory_ops.scan_out_one
+        item.quantity = 0
+        await db.commit()
+        restock.note(req.barcode)
+        return {"message": f'Produkt "{item.name}" war schon leer. Verbleibend: 0'}
 
     old_qty = item.quantity
     new_qty = old_qty - 1
@@ -390,9 +297,9 @@ async def remove_item_by_barcode(
             if new_qty > 0
             else "removed last item"
         ),
-        picnic_client=await _opt_picnic_client(),
     )
     await db.commit()
+    restock.note(req.barcode)
     if deleted:
         return {"message": f"Produkt mit Barcode {req.barcode} wurde entfernt."}
     return {"message": f"Produkt um 1 reduziert. Verbleibend: {new_qty}"}
@@ -426,8 +333,10 @@ async def scan_out(
     x_scanner_token: str | None = Header(default=None),
     settings: Settings = Depends(get_settings),
     db: AsyncSession = Depends(get_db),
+    restock: RestockQueue = Depends(get_api_queue),
 ):
-    """Decrement inventory by one for a scanned barcode.
+    """Decrement inventory by one for a scanned barcode. The rule is checked
+    after the answer: the scanner gives up after 5 s and scans again.
 
     Contract: docs/superpowers/specs/2026-04-05-scanner-api-design.md.
     All response bodies are flat JSON (no FastAPI {"detail": ...} wrapper)
@@ -437,7 +346,7 @@ async def scan_out(
     if auth_fail is not None:
         return auth_fail
 
-    result = await scan_out_one(db, req.barcode, picnic_client=await _opt_picnic_client())
+    result = await scan_out_one(db, req.barcode)
     if result is None:
         return JSONResponse(
             status_code=404,
@@ -448,6 +357,7 @@ async def scan_out(
             },
         )
     await db.commit()
+    restock.note(req.barcode)
     return {
         "status": "ok",
         "barcode": req.barcode,
@@ -476,64 +386,33 @@ async def scan_in(
     if auth_fail is not None:
         return auth_fail
 
-    # Validate storage_location_id up front so we never mutate state on
-    # an invalid request. Unknown id → 400, no side effects.
-    requested_location: StorageLocation | None = None
-    if req.storage_location_id is not None:
-        result = await db.execute(
-            select(StorageLocation).where(StorageLocation.id == req.storage_location_id)
-        )
-        requested_location = result.scalar_one_or_none()
-        if requested_location is None:
-            return JSONResponse(
-                status_code=400,
-                content={
-                    "status": "invalid_storage_location",
-                    "storage_location_id": req.storage_location_id,
-                    "error": f"Lagerort mit ID {req.storage_location_id} existiert nicht",
-                },
-            )
-
-    # Look up existing inventory row (with storage_location eager-loaded
-    # so we can echo it in the response without a lazy load).
-    result = await db.execute(
-        select(InventoryItem)
-        .options(selectinload(InventoryItem.storage_location))
-        .where(InventoryItem.barcode == req.barcode)
-    )
-    existing = result.scalar_one_or_none()
-
-    if existing:
-        # Increment quantity. Existing storage_location is NEVER modified
-        # by scan-in — prevents surprise migration from stale scanner-side
-        # selection. Response echoes the item's CURRENT location, which
-        # may differ from the requested one.
-        existing.quantity += 1
-        new_qty = existing.quantity
-        item_name = existing.name
-        loc_data: dict | None = None
-        if existing.storage_location is not None:
-            loc_data = {
-                "id": existing.storage_location.id,
-                "name": existing.storage_location.name,
-            }
-        await _log_action(
-            db, req.barcode, "scan-in", f"qty → {new_qty}",
-            name=item_name, before=new_qty - 1, after=new_qty,
-        )
+    async def book() -> ScanInResult:
+        # An unknown place is refused before anything is booked, also for a
+        # product that would keep its own: the scanner's list is out of date.
+        location_id = req.storage_location_id
+        if location_id is not None and await db.get(StorageLocation, location_id) is None:
+            raise LocationNotFound(location_id)
+        booked = await book_scan_in(db, req.barcode, location_id=location_id, lookup=lookup_barcode)
         await db.commit()
-        return {
-            "status": "ok",
-            "barcode": req.barcode,
-            "name": item_name,
-            "quantity": new_qty,
-            "storage_location": loc_data,
-            "created": False,
-        }
+        return booked
 
-    # Custom (EIGEN-) products are never auto-created via scan: they must be
-    # defined in the UI first. Skip the external lookup entirely.
-    if is_custom_barcode(req.barcode):
+    try:
+        try:
+            booked = await book()
+        except IntegrityError:
+            # Another scanner or an app has just added the same new product.
+            await db.rollback()
+            booked = await book()
+    except LocationNotFound:
+        return JSONResponse(
+            status_code=400,
+            content={
+                "status": "invalid_storage_location",
+                "storage_location_id": req.storage_location_id,
+                "error": f"Lagerort mit ID {req.storage_location_id} existiert nicht",
+            },
+        )
+    except UnknownCustomProduct:
         return JSONResponse(
             status_code=404,
             content={
@@ -542,33 +421,18 @@ async def scan_in(
                 "error": "Unbekanntes eigenes Produkt — bitte erst anlegen",
             },
         )
+    if booked.created:
+        runner.request_run("barcode")
 
-    # New item — resolve product details via the normal lookup pipeline.
-    # Unknown barcodes become "Unbekanntes Produkt" and still return 200;
-    # the user can clean them up later via the web UI.
-    product = await lookup_barcode(req.barcode)
-    item = InventoryItem(
-        barcode=req.barcode,
-        name=product["name"],
-        quantity=1,
-        category=product["category"],
-        image_url=product.get("image_url"),
-        storage_location_id=requested_location.id if requested_location else None,
-    )
-    db.add(item)
-    await _log_action(db, req.barcode, "scan-in", "new item", name=item.name, before=0, after=1)
-    await db.commit()
-
-    loc_response: dict | None = None
-    if requested_location is not None:
-        loc_response = {"id": requested_location.id, "name": requested_location.name}
+    # The place the item is at, which may differ from the requested one.
+    item, place = booked.item, booked.item.storage_location
     return {
         "status": "ok",
         "barcode": req.barcode,
-        "name": product["name"],
-        "quantity": 1,
-        "storage_location": loc_response,
-        "created": True,
+        "name": item.name,
+        "quantity": item.quantity,
+        "storage_location": {"id": place.id, "name": place.name} if place is not None else None,
+        "created": booked.created,
     }
 
 
@@ -577,26 +441,25 @@ async def update_item(
     barcode: str,
     req: InventoryUpdateRequest,
     db: AsyncSession = Depends(get_db),
+    restock: RestockQueue = Depends(get_api_queue),
 ):
-    result = await db.execute(
-        select(InventoryItem).where(InventoryItem.barcode == barcode)
-    )
-    item = result.scalar_one_or_none()
+    item = await item_for_update(db, barcode)
     if not item:
         raise HTTPException(status_code=404, detail=f"Kein Artikel mit Barcode {barcode} gefunden")
 
+    went_down = False
     if req.quantity is not None:
         old_qty = item.quantity
         if req.quantity < old_qty:
-            # Decrement path: helper enforces delete-iff-not-tracked and
-            # fires the restock check.
+            # Decrement path: helper enforces delete-iff-not-tracked; the
+            # restock check follows the commit.
+            went_down = True
             deleted = await _apply_decrement(
                 db,
                 item,
                 req.quantity,
                 action="update" if req.quantity > 0 else "delete",
                 log_details=f"quantity: {old_qty} → {req.quantity}",
-                picnic_client=await _opt_picnic_client(),
             )
             if deleted:
                 await db.commit()
@@ -620,6 +483,8 @@ async def update_item(
         item.include_in_sheet = req.include_in_sheet
 
     await db.commit()
+    if went_down:
+        restock.note(barcode)
     return {"message": f"Artikel mit Barcode {barcode} aktualisiert."}
 
 
@@ -627,26 +492,15 @@ async def update_item(
 async def delete_item(
     barcode: str,
     db: AsyncSession = Depends(get_db),
+    restock: RestockQueue = Depends(get_api_queue),
 ):
-    result = await db.execute(
-        select(InventoryItem).where(InventoryItem.barcode == barcode)
-    )
-    item = result.scalar_one_or_none()
+    item = await item_for_update(db, barcode)
     if not item:
         raise HTTPException(status_code=404, detail=f"Kein Artikel mit Barcode {barcode} gefunden")
 
-    await _log_action(db, barcode, "delete", name=item.name, before=item.quantity, after=0)
-    await db.delete(item)
-    # Inventory dropped to zero: if a TrackedProduct rule exists, refill
-    # the Picnic cart. Without this the explicit-delete path silently
-    # bypassed auto-restock that scan-out-to-zero would have triggered.
-    await check_and_enqueue(
-        db,
-        barcode=barcode,
-        new_quantity=0,
-        picnic_client=await _opt_picnic_client(),
-    )
+    await book_delete(db, item)
     await db.commit()
+    restock.note(barcode)  # gone is short as well, if there is a rule
     return {"message": f"Artikel mit Barcode {barcode} wurde gelöscht."}
 
 
@@ -687,7 +541,11 @@ async def export_data(db: AsyncSession = Depends(get_db)):
 
 
 @router.post("/import")
-async def import_data(db: AsyncSession = Depends(get_db), file: UploadFile = ...):
+async def import_data(
+    db: AsyncSession = Depends(get_db),
+    restock: RestockQueue = Depends(get_api_queue),
+    file: UploadFile = ...,
+):
     """Import inventory data from JSON backup. Merges with existing data."""
     import json
 
@@ -698,7 +556,7 @@ async def import_data(db: AsyncSession = Depends(get_db), file: UploadFile = ...
         raise HTTPException(status_code=400, detail="Ungültige JSON Datei")
 
     imported_count = 0
-    imported_barcodes: list[tuple[str, int]] = []  # (barcode, post-import qty)
+    imported_barcodes: list[str] = []
 
     # Import storage locations
     for loc_name in data.get("storage_locations", []):
@@ -740,34 +598,34 @@ async def import_data(db: AsyncSession = Depends(get_db), file: UploadFile = ...
             exp_date = date.fromisoformat(item_data["expiration_date"])
 
         if existing:
+            name = item_data.get("name", existing.name)
+            category = item_data.get("category", existing.category)
+            if (name, category) != (existing.name, existing.category):
+                existing.groomed_at = None  # the groomer sorts the row in again
             existing.quantity = item_data.get("quantity", existing.quantity)
-            existing.name = item_data.get("name", existing.name)
-            existing.category = item_data.get("category", existing.category)
+            existing.name = name
+            existing.category = category
             existing.storage_location_id = location_id
             existing.expiration_date = exp_date
-            imported_barcodes.append((existing.barcode, existing.quantity))
+            imported_barcodes.append(existing.barcode)
         else:
-            new_qty = item_data.get("quantity", 1)
             db.add(InventoryItem(
                 barcode=item_data["barcode"],
                 name=item_data.get("name", "Unbekannt"),
-                quantity=new_qty,
+                quantity=item_data.get("quantity", 1),
                 category=item_data.get("category", "Unbekannt"),
                 storage_location_id=location_id,
                 expiration_date=exp_date,
             ))
-            imported_barcodes.append((item_data["barcode"], new_qty))
+            imported_barcodes.append(item_data["barcode"])
         imported_count += 1
 
+    await db.commit()
     # Tracked-product rules survive backup/restore but the import overwrote
     # quantities without going through _apply_decrement, so the auto-restock
     # trigger was never fired. Re-check each imported barcode against its
     # rule so anything that ended up below threshold gets queued.
-    picnic = await _opt_picnic_client()
-    for barcode, qty in imported_barcodes:
-        await check_and_enqueue(
-            db, barcode=barcode, new_quantity=qty, picnic_client=picnic
-        )
-
-    await db.commit()
+    for barcode in imported_barcodes:
+        restock.note(barcode)
+    runner.request_run("import")
     return {"message": f"{imported_count} Artikel importiert."}

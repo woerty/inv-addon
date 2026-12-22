@@ -20,7 +20,7 @@ from app.schemas.picnic import (
     DeliverySlotsResponse,
     OrderPlacedResult,
 )
-from app.services.picnic.client import PicnicClientProtocol
+from app.services.picnic.client import PicnicClientProtocol, surely_refused
 
 log = logging.getLogger("picnic.checkout")
 
@@ -41,9 +41,11 @@ class PicnicCheckoutError(Exception):
 
 async def parse_delivery_slots(client: PicnicClientProtocol) -> DeliverySlotsResponse:
     """Fetch available delivery slots plus the cart total for MOV comparison."""
-    raw = await client.get_delivery_slots()
-    cart = await client.get_cart()
+    return slots_from_raw(await client.get_delivery_slots(), await client.get_cart())
 
+
+def slots_from_raw(raw: dict, cart: dict) -> DeliverySlotsResponse:
+    """The same from Picnic's two answers."""
     slots = [
         DeliverySlot(
             slot_id=s["slot_id"],
@@ -90,7 +92,12 @@ async def place_order(
     interval_s: float = 1.5,
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
 ) -> OrderPlacedResult:
-    """Place the current cart as an order: checkout -> pay -> poll until FINISHED."""
+    """Place the current cart as an order: checkout -> pay -> poll until FINISHED.
+
+    PROCESSING means that the outcome is open: the payment went out and was
+    not surely refused, but no final status came back. The order may well
+    exist, so don't place it again.
+    """
     cart = await client.get_cart()
     mts = cart.get("mts", 0)
 
@@ -104,7 +111,28 @@ async def place_order(
         message = (checkout.get("error") or {}).get("message") or "Checkout fehlgeschlagen"
         raise PicnicCheckoutError(message)
 
-    payment = await client.initiate_payment(order_id)
+    # Verified live: without a terminal status the cart is in fact cleared and
+    # the items land on the order, so reporting failure would be wrong (and
+    # risk a duplicate re-order).
+    outcome_open = OrderPlacedResult(
+        order_id=order_id,
+        status="PROCESSING",
+        total_price_cents=checkout.get("total_price"),
+    )
+
+    try:
+        payment = await client.initiate_payment(order_id)
+    except Exception as exc:
+        if surely_refused(exc):
+            raise
+        log.warning("order %s: no readable answer to the payment, outcome open", order_id, exc_info=True)
+        return outcome_open
+    if not isinstance(payment, dict):
+        log.warning("order %s: the payment was answered with %.80r, outcome open", order_id, payment)
+        return outcome_open
+    error = payment.get("error")
+    if isinstance(error, dict) and error.get("code"):
+        raise PicnicCheckoutError(error.get("message") or "Checkout fehlgeschlagen")
     # On success this is "" (empty string); a real 3DS challenge carries a URL.
     if payment.get("issuer_authentication_url"):
         raise PicnicCheckoutError(
@@ -114,8 +142,12 @@ async def place_order(
 
     # Status is polled by order_id (NOT the payment transaction_id, which 404s).
     for attempt in range(max_attempts):
-        raw = await client.get_checkout_status(order_id)
-        status = (raw.get("checkout_status") or raw.get("status") or "").upper()
+        try:
+            raw = await client.get_checkout_status(order_id)
+            status = (raw.get("checkout_status") or raw.get("status") or "").upper()
+        except Exception:  # noqa: BLE001 - whatever failed here, the payment went out and wasn't refused
+            log.warning("order %s: status unreadable, outcome open", order_id, exc_info=True)
+            return outcome_open
         if status in _DONE_STATUSES:
             return OrderPlacedResult(
                 order_id=order_id,
@@ -127,12 +159,4 @@ async def place_order(
         if attempt < max_attempts - 1:
             await sleep(interval_s)
 
-    # Order was submitted (we have an order_id and payment was accepted without
-    # 3DS) but no terminal status arrived in time. Verified live: the cart is in
-    # fact cleared and the items land on the order, so reporting failure here
-    # would be wrong (and risk a duplicate re-order). Report it as submitted.
-    return OrderPlacedResult(
-        order_id=order_id,
-        status="PROCESSING",
-        total_price_cents=checkout.get("total_price"),
-    )
+    return outcome_open

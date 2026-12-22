@@ -1,13 +1,18 @@
 """Meal planner: what the plan needs bought, and putting it into the cart."""
 
+from datetime import datetime, timedelta
+
 import pytest
 from httpx import AsyncClient
 
 from app.main import app
 from app.models.inventory import InventoryItem
 from app.models.picnic import PicnicEanLink, PicnicProduct
+from app.models.tracked_product import TrackedProduct
 from app.routers import planner
+from app.services import meal_plan, plan_ops
 from app.services.picnic.client import PicnicAPIError, get_picnic_client
+from app.services.picnic.ean_links import stored_picnic_id
 from tests.conftest import TestingSessionLocal
 from tests.fixtures.picnic.fake_client import FakePicnicClient
 
@@ -28,13 +33,13 @@ def picnic(monkeypatch):
     from app.config import get_settings
 
     get_settings.cache_clear()
-    planner.forget_live_cart()
+    plan_ops.forget_live_cart()
     try:
         yield fake
     finally:
         app.dependency_overrides.pop(get_picnic_client, None)
         get_settings.cache_clear()
-        planner.forget_live_cart()
+        plan_ops.forget_live_cart()
 
 
 async def _person(client: AsyncClient, name: str) -> dict:
@@ -131,6 +136,64 @@ async def test_stock_cart_and_open_orders_are_taken_off(client: AsyncClient, pic
     assert item["similar_stock"] == [{"name": "Ja! Spaghetti 500 g", "quantity": 2}]
 
 
+async def test_stock_counted_through_an_equivalent_link_is_named(client: AsyncClient):
+    """Spaghetti from other shops the groomer counts as Picnic's: the need says which."""
+    dish = await _dish(client, "Bolognese", [{**SPAGHETTI, "packs": 6}])
+    await _plan(client, dish)
+    await _seed(
+        PicnicEanLink(ean="8000270013122", picnic_id="s200"),
+        InventoryItem(barcode="8000270013122", name="Barilla Spaghetti", quantity=1),
+        PicnicEanLink(ean="4337256114567", picnic_id="s200", source="equivalent"),
+        InventoryItem(barcode="4337256114567", name="ja! Spaghetti", quantity=2),
+        PicnicEanLink(ean="EIGEN-NUDELN", picnic_id="s200", source="equivalent"),
+        InventoryItem(barcode="EIGEN-NUDELN", name="Spaghetti vom Markt", quantity=1),
+        PicnicEanLink(ean="4388844000000", picnic_id="s200", source="equivalent"),
+        InventoryItem(barcode="4388844000000", name="REWE Spaghetti", quantity=0),
+    )
+
+    (item,) = (await _needs(client))["items"]
+    assert (item["stock"], item["missing"]) == (4, 2)
+    assert item["equivalent_stock"] == [
+        {"name": "ja! Spaghetti", "quantity": 2}, {"name": "Spaghetti vom Markt", "quantity": 1}]
+
+
+BUTTER = {"name": "Butter", "amount": "1 Pck", "picnic_id": "s7", "picnic_name": "Butter", "packs": 1}
+
+
+@pytest.mark.parametrize("both_asked", [False, True])
+async def test_a_pack_counts_for_the_product_it_is_linked_to_and_no_other(client: AsyncClient, both_asked):
+    """The catalog may still have the EAN at the wrong product, and a rule on it too."""
+    dish = await _dish(client, "Nudeln", [{**SPAGHETTI, "packs": 1}] + [BUTTER] * both_asked)
+    await _plan(client, dish)
+    await _seed(
+        PicnicProduct(picnic_id="s200", ean="111", name="Barilla Spaghetti"),
+        PicnicProduct(picnic_id="s7", name="Butter"),
+        TrackedProduct(barcode="111", picnic_id="s200", name="Spaghetti", min_quantity=1, target_quantity=2),
+        PicnicEanLink(ean="111", picnic_id="s7", source="paired"),
+        InventoryItem(barcode="111", name="Butter", quantity=3),
+    )
+    stock = {item["picnic_id"]: item["stock"] for item in (await _needs(client))["items"]}
+    assert stock == {"s200": 0} | ({"s7": 3} if both_asked else {})
+
+
+@pytest.mark.parametrize("newest", ["s200", "s7"])
+async def test_an_ean_of_several_products_counts_for_the_one_seen_last(newest):
+    """As for a restock rule, and for one only, whichever is asked about."""
+    seen = datetime(2026, 12, 1)
+    await _seed(
+        *(PicnicProduct(picnic_id=picnic_id, ean="111", name=picnic_id,
+                        last_seen=seen + timedelta(days=picnic_id == newest)) for picnic_id in ("s200", "s7")),
+        InventoryItem(barcode="111", name="Butter", quantity=3),
+    )
+    async with TestingSessionLocal() as db:
+        assert await stored_picnic_id(db, "111") == (True, newest)
+        assert await meal_plan.counted_picnic_id(db, "111") == newest
+        for asked in (["s200"], ["s7"], ["s200", "s7"]):
+            counts = newest in asked
+            assert await meal_plan.stock_by_picnic_id(db, asked) == (
+                {newest: 3} if counts else {}, {"111"} if counts else set())
+
+
 async def test_ingredients_without_a_product_are_reported(client: AsyncClient):
     dish = await _dish(client, "Suppe", [{"name": "Lauch", "amount": "1 Stange"}])
     other = await _dish(client, "Quiche", [{"name": "Lauch", "amount": "2 Stangen"}])
@@ -146,6 +209,47 @@ async def test_ingredients_without_a_product_are_reported(client: AsyncClient):
     assert sorted(row["ingredient_ids"]) == sorted(
         [dish["ingredients"][0]["id"], other["ingredients"][0]["id"]]
     )
+
+
+async def test_unlinked_names_that_differ_in_brackets_are_rows_of_their_own(client: AsyncClient):
+    """Linking a row links its name: one row for both would leave half of it open."""
+    dish = await _dish(client, "Salat", [{"name": "Tomaten", "amount": "2"},
+                                         {"name": "Tomaten (Dose)", "amount": "400 g"},
+                                         {"name": "tomaten", "amount": "3"}])
+    await _plan(client, dish)
+
+    fresh, canned = (await _needs(client))["unlinked"]
+    assert [(row["name"], row["amounts"], len(row["ingredient_ids"])) for row in (fresh, canned)] == [
+        ("Tomaten", ["2", "3"], 2), ("Tomaten (Dose)", ["400 g"], 1)]
+
+    r = await client.put(f"/api/planner/ingredients/{fresh['ingredient_ids'][0]}/link",
+                         json={"picnic_id": "t1", "picnic_name": "Rispentomaten", "packs": 1})
+    assert r.json() == {"changed": 2}
+    needs = await _needs(client)
+    assert [row["name"] for row in needs["unlinked"]] == ["Tomaten (Dose)"]
+    assert [item["picnic_id"] for item in needs["items"]] == ["t1"]
+
+
+async def test_unlinked_rows_say_whether_the_groomer_still_tries(client: AsyncClient):
+    """`new` means the groomer will still look for a product; `none` means it gave up
+    (nothing found) or a person removed the product. One `new` ingredient is enough."""
+    soup = await _dish(client, "Suppe", [
+        {"name": "Lauch", "amount": "1 Stange"},
+        {"name": "Liebstöckel", "amount": "1 Bund", "link_state": "none"},
+        {"name": "Ingwer", "amount": "1 Stück", "link_state": "none"},
+    ])
+    curry = await _dish(client, "Curry", [{"name": "Ingwer", "amount": "2 Stück"}])
+    await _plan(client, soup)
+    await _plan(client, curry, day=WEDNESDAY)
+    assert [i["link_state"] for i in soup["ingredients"]] == ["new", "none", "none"]
+    assert curry["ingredients"][0]["link_state"] == "new"
+
+    rows = {row["name"]: row for row in (await _needs(client))["unlinked"]}
+    assert rows["Lauch"]["auto_pending"] is True
+    assert rows["Liebstöckel"]["auto_pending"] is False
+    # Same name, one given up and one still open: the groomer still tries.
+    assert len(rows["Ingwer"]["ingredient_ids"]) == 2
+    assert rows["Ingwer"]["auto_pending"] is True
 
 
 async def test_proposals_count_only_on_request(client: AsyncClient):
@@ -197,6 +301,7 @@ async def test_to_cart_adds_and_reports_what_picnic_refused(client: AsyncClient,
         return {"ok": True}
 
     picnic.add_product = add_product
+    await _needs(client)
     r = await client.post(
         "/api/planner/needs/to-cart",
         json={"items": [{"picnic_id": "s200", "count": 2}, {"picnic_id": "gone", "count": 1},
@@ -213,6 +318,7 @@ async def test_to_cart_adds_and_reports_what_picnic_refused(client: AsyncClient,
 
 async def test_to_cart_stops_at_the_first_unexpected_failure(client: AsyncClient, picnic):
     picnic.raise_on_add = {"s2": "Verbindung weg"}
+    await _needs(client)
     r = await client.post(
         "/api/planner/needs/to-cart",
         json={"items": [{"picnic_id": p, "count": 1} for p in ("s1", "s2", "s3")]},

@@ -29,22 +29,30 @@ from app.schemas.tracked_product import (
     TrackedProductRead,
     TrackedProductUpdate,
 )
-from app.services.picnic.catalog import (
-    PicnicProductData,
-    get_product,
-    get_product_by_ean,
-    upsert_product,
-)
+from app.services.groomer import runner
+from app.services.picnic.catalog import get_product, lock_products
 from app.services.picnic.client import (
     PicnicAPIError,
     PicnicClientProtocol,
     PicnicNotConfigured,
     PicnicReauthRequired,
-    get_picnic_client,
 )
-from app.services.picnic.ean_links import linked_barcodes, linked_quantity
-from app.services.restock import check_and_enqueue, reconcile_all, reconcile_lock
-from app.services.tracked_products import is_synthetic_barcode, make_synthetic_barcode
+from app.services.picnic.ean_links import SOURCES, linked_barcodes, linked_quantity, pair_by_hand
+from app.services.picnic.pacing import page_picnic
+from app.services.restock import reconcile_all, reconcile_lock
+from app.services.restock_queue import RestockQueue, get_api_queue
+from app.services.tracked_products import (
+    RuleExists,
+    add_rule,
+    change_rule,
+    is_synthetic_barcode,
+    lock_rules,
+    make_synthetic_barcode,
+    preview_picnic,
+    rule_for_update,
+    rule_name,
+)
+from app.services.tracked_products import resolve_picnic as _resolve_picnic
 
 router = APIRouter()
 log = logging.getLogger(__name__)
@@ -61,47 +69,6 @@ def _require_enabled() -> None:
             status_code=503,
             detail={"error": "picnic_not_configured"},
         )
-
-
-async def _resolve_picnic(
-    db: AsyncSession,
-    client: PicnicClientProtocol,
-    barcode: str,
-) -> tuple[PicnicProduct | None, str]:
-    """Cache-first Picnic lookup by EAN. Returns (row, reason).
-
-    reason ∈ {"cache_hit", "live_lookup", "not_in_picnic_catalog"}.
-    On live hit, caches into picnic_products before returning.
-    """
-    cached = await get_product_by_ean(db, barcode)
-    if cached is not None:
-        return cached, "cache_hit"
-
-    result = await client.get_article_by_gtin(barcode)
-    if result is None:
-        return None, "not_in_picnic_catalog"
-
-    row = await upsert_product(
-        db,
-        PicnicProductData(
-            picnic_id=result["id"],
-            ean=barcode,
-            name=result["name"],
-            unit_quantity=result.get("unit_quantity"),
-            image_id=result.get("image_id"),
-            last_price_cents=result.get("display_price"),
-        ),
-    )
-    return row, "live_lookup"
-
-
-async def _current_inventory_quantity(db: AsyncSession, barcode: str) -> int:
-    row = (
-        await db.execute(
-            select(InventoryItem).where(InventoryItem.barcode == barcode)
-        )
-    ).scalar_one_or_none()
-    return row.quantity if row is not None else 0
 
 
 async def _build_read_model(db: AsyncSession, tp: TrackedProduct) -> TrackedProductRead:
@@ -150,20 +117,17 @@ async def list_tracked(db: AsyncSession = Depends(get_db)):
 )
 async def resolve_preview(
     req: ResolvePreviewRequest,
-    client: PicnicClientProtocol = Depends(get_picnic_client),
+    client: PicnicClientProtocol = Depends(page_picnic),
     db: AsyncSession = Depends(get_db),
 ):
     _require_enabled()
     try:
-        row, reason = await _resolve_picnic(db, client, req.barcode)
+        row, reason = await preview_picnic(db, client, req.barcode)
     except PicnicNotConfigured:
         raise HTTPException(status_code=503, detail={"error": "picnic_not_configured"})
     except PicnicReauthRequired:
         raise HTTPException(status_code=503, detail={"error": "picnic_reauth_required"})
-    if row is not None:
-        # Only commit if _resolve_picnic actually upserted (live_lookup path).
-        # cache_hit is a pure read; miss returns early with no writes.
-        await db.commit()
+    await db.commit()  # what preview_picnic has kept, if anything
     if row is None:
         return ResolvePreviewResponse(
             resolved=False,
@@ -183,12 +147,22 @@ async def resolve_preview(
     )
 
 
+def _already_tracked(barcode: str) -> HTTPException:
+    return HTTPException(status_code=409, detail={"error": "already_tracked", "barcode": barcode})
+
+
 @router.post("", response_model=TrackedProductRead, status_code=201)
 async def create_tracked(
     req: TrackedProductCreate,
-    client: PicnicClientProtocol = Depends(get_picnic_client),
+    client: PicnicClientProtocol = Depends(page_picnic),
     db: AsyncSession = Depends(get_db),
+    restock: RestockQueue = Depends(get_api_queue),
 ):
+    """Make a rule. It is checked against the stock after the answer.
+
+    409 already_tracked with the barcode of the rule that is in the way: on this
+    barcode, or on another pack of the same product.
+    """
     _require_enabled()
 
     # Determine the effective barcode: real (user-supplied) or synthetic.
@@ -199,16 +173,8 @@ async def create_tracked(
         effective_barcode = make_synthetic_barcode(req.picnic_id)
 
     # Reject duplicate up front before hitting Picnic API.
-    existing = (
-        await db.execute(
-            select(TrackedProduct).where(TrackedProduct.barcode == effective_barcode)
-        )
-    ).scalar_one_or_none()
-    if existing is not None:
-        raise HTTPException(
-            status_code=409,
-            detail={"error": "already_tracked", "barcode": effective_barcode},
-        )
+    if await db.get(TrackedProduct, effective_barcode) is not None:
+        raise _already_tracked(effective_barcode)
 
     if req.barcode is not None:
         # Classic path: resolve Picnic mapping from barcode via get_article_by_gtin.
@@ -224,21 +190,15 @@ async def create_tracked(
                 status_code=422,
                 detail={"error": "picnic_product_not_found", "barcode": req.barcode},
             )
+        await db.commit()
 
-        # Prefer the inventory row's name (user-custom) over Picnic's, if present.
-        inventory_row = (
-            await db.execute(
-                select(InventoryItem).where(InventoryItem.barcode == req.barcode)
-            )
-        ).scalar_one_or_none()
-        display_name = inventory_row.name if inventory_row is not None else picnic_row.name
+        item_name = await db.scalar(select(InventoryItem.name).where(InventoryItem.barcode == req.barcode))
+        display_name = rule_name(item_name, picnic_row)
         picnic_id = picnic_row.picnic_id
-        current_qty = inventory_row.quantity if inventory_row is not None else 0
     else:
         # Synth path: picnic_id and name come directly from the request.
         display_name = req.name or req.picnic_id
         picnic_id = req.picnic_id
-        current_qty = 0  # No inventory item for synth-subscribed products.
 
     tp = TrackedProduct(
         barcode=effective_barcode,
@@ -247,23 +207,20 @@ async def create_tracked(
         min_quantity=req.min_quantity,
         target_quantity=req.target_quantity,
     )
-    db.add(tp)
-    await db.flush()
-
-    # Immediate check: if the inventory quantity is already below the new
-    # threshold, add directly to the Picnic cart in the same transaction.
-    await check_and_enqueue(
-        db, barcode=effective_barcode, new_quantity=current_qty, picnic_client=client
-    )
+    try:
+        await add_rule(db, tp, placeholder_beside=True)
+    except RuleExists as exc:
+        raise _already_tracked(exc.rule.barcode) from None
 
     result = await _build_read_model(db, tp)
     await db.commit()
+    restock.note(effective_barcode)  # the stock may be below the new minimum already
     return result
 
 
 @router.post("/reconcile", response_model=ReconcileResponse)
 async def reconcile(
-    client: PicnicClientProtocol = Depends(get_picnic_client),
+    client: PicnicClientProtocol = Depends(page_picnic),
     db: AsyncSession = Depends(get_db),
 ):
     """Re-check every rule now (the same run the scheduler does every few hours)."""
@@ -290,6 +247,7 @@ async def reconcile(
             detail={"error": "Abgleich fehlgeschlagen, Details im Add-on-Log"},
         )
     await db.commit()
+    runner.request_run("restock")  # new GTIN misses are new "gilt als" cases
     return ReconcileResponse(
         checked=summary.checked,
         resolved=summary.resolved,
@@ -303,16 +261,12 @@ async def reconcile(
 async def update_tracked(
     barcode: str,
     req: TrackedProductUpdate,
-    client: PicnicClientProtocol = Depends(get_picnic_client),
     db: AsyncSession = Depends(get_db),
+    restock: RestockQueue = Depends(get_api_queue),
 ):
     _require_enabled()
 
-    tp = (
-        await db.execute(
-            select(TrackedProduct).where(TrackedProduct.barcode == barcode)
-        )
-    ).scalar_one_or_none()
+    tp = await rule_for_update(db, barcode)
     if tp is None:
         raise HTTPException(status_code=404, detail={"error": "not_found"})
 
@@ -326,34 +280,21 @@ async def update_tracked(
             detail={"error": "target_must_be_gte_min"},
         )
 
-    tp.min_quantity = new_min
-    tp.target_quantity = new_target
-    await db.flush()
-    # updated_at is set server-side and expired by the flush; load it now,
-    # _build_read_model reads it synchronously.
-    await db.refresh(tp)
-
-    # Re-run the threshold check so a raised min_quantity/target_quantity
-    # triggers a Picnic cart addition. Lowered thresholds are no-ops by
-    # add-only semantics.
-    current_qty = await _current_inventory_quantity(db, barcode)
-    await check_and_enqueue(
-        db, barcode=barcode, new_quantity=current_qty, picnic_client=client
-    )
+    await change_rule(db, tp, min_quantity=new_min, target_quantity=new_target)
 
     result = await _build_read_model(db, tp)
     await db.commit()
+    # Re-run the threshold check so a raised min_quantity/target_quantity
+    # triggers a Picnic cart addition. Lowered thresholds are no-ops by
+    # add-only semantics.
+    restock.note(barcode)
     return result
 
 
 @router.delete("/{barcode}")
 async def delete_tracked(barcode: str, db: AsyncSession = Depends(get_db)):
     _require_enabled()
-    tp = (
-        await db.execute(
-            select(TrackedProduct).where(TrackedProduct.barcode == barcode)
-        )
-    ).scalar_one_or_none()
+    tp = await rule_for_update(db, barcode)
     if tp is None:
         raise HTTPException(status_code=404, detail={"error": "not_found"})
     await db.delete(tp)
@@ -374,15 +315,13 @@ async def promote_barcode(
 
     If ``new_barcode`` already exists as a tracked-product PK, the existing
     real row is deleted and the synth row absorbs its position ("promoted
-    synth wins" merge semantics).
+    synth wins" merge semantics). 409 already_tracked when the product has a
+    rule on yet another real barcode: there may be only one, see add_rule.
     """
     _require_enabled()
 
-    synth_row = (
-        await db.execute(
-            select(TrackedProduct).where(TrackedProduct.barcode == barcode)
-        )
-    ).scalar_one_or_none()
+    await lock_rules(db)  # an app may be making a rule on new_barcode just now
+    synth_row = await rule_for_update(db, barcode)
     if synth_row is None:
         raise HTTPException(status_code=404, detail={"error": "not_found"})
 
@@ -399,12 +338,16 @@ async def promote_barcode(
             detail={"error": "invalid_new_barcode"},
         )
 
-    # Check for PK collision with an existing real-barcode row.
-    existing_real = (
-        await db.execute(
-            select(TrackedProduct).where(TrackedProduct.barcode == new_barcode)
+    others = await db.execute(
+        select(TrackedProduct.barcode).where(
+            TrackedProduct.picnic_id == synth_row.picnic_id, TrackedProduct.barcode.not_in([barcode, new_barcode])
         )
-    ).scalar_one_or_none()
+    )
+    if (other := others.scalars().first()) is not None:
+        raise _already_tracked(other)
+
+    # Check for PK collision with an existing real-barcode row.
+    existing_real = await rule_for_update(db, new_barcode)
     merged = existing_real is not None
     if merged:
         await db.delete(existing_real)
@@ -425,10 +368,14 @@ async def promote_barcode(
     db.add(promoted)
     await db.flush()
 
-    # Also update the PicnicProduct cache row with the newly-learned EAN.
+    # Also update the PicnicProduct cache row with the newly-learned EAN. A rule
+    # on this very barcode says what it is: its packs count for no other one.
+    await lock_products(db, [preserved["picnic_id"]], [new_barcode])
     picnic_product = await get_product(db, preserved["picnic_id"])
     if picnic_product is not None and picnic_product.ean is None:
         picnic_product.ean = new_barcode
+        await db.flush()
+    await pair_by_hand(db, new_barcode, preserved["picnic_id"], over=SOURCES)
 
     read_model = await _build_read_model(db, promoted)
     await db.commit()

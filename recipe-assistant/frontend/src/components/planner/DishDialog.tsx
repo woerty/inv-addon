@@ -20,7 +20,8 @@ import EditIcon from "@mui/icons-material/Edit";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { createDish, deleteDish, getDish, updateDish } from "../../api/client";
-import type { Dish, DishIngredientInput, DishInput } from "../../types";
+import { useGroomerReady } from "../../hooks/useGroomer";
+import type { Dish, DishIngredientInput, DishInput, LinkState } from "../../types";
 import { useNotification } from "../NotificationProvider";
 import LinkDialog from "./LinkDialog";
 import { errorText, fmtPacks } from "./plannerUtils";
@@ -44,6 +45,41 @@ const toInput = (dish: Dish): DishInput => ({
   ingredients: dish.ingredients.map(({ id: _id, ...rest }) => rest),
 });
 
+/** What a new name changes: a product the groomer found was for the old name;
+ *  one a person set stays. */
+const renamed = (item: DishIngredientInput, name: string): Partial<DishIngredientInput> =>
+  item.link_state === "auto" || item.link_state === "unsure" || item.link_state === "new"
+    ? { name, picnic_id: null, picnic_name: null, packs: 1, link_state: undefined }
+    : { name, link_state: undefined };
+
+/** What a new amount changes: the groomer estimates the packs of its own links
+ *  again ("new" with a product); packs a person set stay. */
+const withAmount = (item: DishIngredientInput, amount: string): Partial<DishIngredientInput> =>
+  item.link_state === "auto" || item.link_state === "unsure" ? { amount, link_state: "new" } : { amount };
+
+/** Who linked the product, for the groomer's states; a person's link and "no
+ *  product" need no hint. `ready`: the groomer will link what is still "new". */
+const LinkStateChip = ({ state, ready }: { state?: LinkState; ready: boolean }) => {
+  const chip =
+    state === "auto"
+      ? { label: "automatisch", color: "default" as const }
+      : state === "unsure"
+        ? { label: "bitte prüfen", color: "warning" as const }
+        : state === "new" && ready
+          ? { label: "wird zugeordnet", color: "default" as const }
+          : null;
+  if (!chip) return null;
+  return (
+    <Chip
+      size="small"
+      variant="outlined"
+      color={chip.color}
+      label={chip.label}
+      sx={{ height: 20, fontSize: "0.7rem", flexShrink: 0 }}
+    />
+  );
+};
+
 export type DishDialogTarget =
   | { mode: "new"; initial?: Partial<DishInput> }
   | { mode: "open"; dishId: number };
@@ -63,6 +99,7 @@ const DishDialog = ({
   onDeleted: (dishId: number) => void;
 }) => {
   const { notify } = useNotification();
+  const groomerReady = useGroomerReady(target !== null);
   const [dish, setDish] = useState<Dish | null>(null);
   const [form, setForm] = useState<DishInput>(EMPTY);
   const [editing, setEditing] = useState(false);
@@ -185,16 +222,22 @@ const DishDialog = ({
                 <Typography variant="body2" sx={{ width: 90, flexShrink: 0 }} color="text.secondary">
                   {item.amount}
                 </Typography>
-                <Typography variant="body2" sx={{ flex: 1 }}>
-                  {item.name}
-                </Typography>
-                <Typography variant="caption" color={item.staple || item.picnic_id ? "text.secondary" : "warning.main"}>
-                  {item.staple
-                    ? "Grundzutat"
-                    : item.picnic_id
-                      ? `${fmtPacks(item.packs)} × ${item.picnic_name ?? item.picnic_id}`
-                      : "kein Picnic-Produkt"}
-                </Typography>
+                {/* Product and hint go under the name when the line is too short (phone). */}
+                <Box sx={{ flex: 1, minWidth: 0, display: "flex", flexWrap: "wrap", alignItems: "baseline", columnGap: 1 }}>
+                  <Typography variant="body2" sx={{ flex: "1 1 auto" }}>
+                    {item.name}
+                  </Typography>
+                  <Box sx={{ display: "flex", alignItems: "center", gap: 0.75, minWidth: 0 }}>
+                    <Typography variant="caption" color={item.staple || item.picnic_id ? "text.secondary" : "warning.main"}>
+                      {item.staple
+                        ? "Grundzutat"
+                        : item.picnic_id
+                          ? `${fmtPacks(item.packs)} × ${item.picnic_name ?? item.picnic_id}`
+                          : "kein Picnic-Produkt"}
+                    </Typography>
+                    {!item.staple && <LinkStateChip state={item.link_state} ready={groomerReady} />}
+                  </Box>
+                </Box>
               </Box>
             ))}
             {dish.instructions && (
@@ -249,14 +292,14 @@ const DishDialog = ({
                   size="small"
                   label="Zutat"
                   value={item.name}
-                  onChange={(e) => setIngredient(index, { name: e.target.value })}
+                  onChange={(e) => setIngredient(index, renamed(item, e.target.value))}
                   sx={{ flex: "2 1 150px" }}
                 />
                 <TextField
                   size="small"
                   label="Menge"
                   value={item.amount}
-                  onChange={(e) => setIngredient(index, { amount: e.target.value })}
+                  onChange={(e) => setIngredient(index, withAmount(item, e.target.value))}
                   sx={{ flex: "1 1 90px" }}
                 />
                 <Tooltip title="Grundzutat: ist ohnehin im Haus und wird nicht eingekauft">
@@ -264,21 +307,32 @@ const DishDialog = ({
                     <Checkbox
                       size="small"
                       checked={item.staple}
-                      onChange={(e) => setIngredient(index, { staple: e.target.checked })}
+                      onChange={(e) =>
+                        // "none" came with being a staple: an ingredient to buy is looked at anew.
+                        setIngredient(
+                          index,
+                          !e.target.checked && item.link_state === "none"
+                            ? { staple: false, link_state: undefined }
+                            : { staple: e.target.checked }
+                        )
+                      }
                     />
                     <Typography variant="caption" color="text.secondary">
                       Grundzutat
                     </Typography>
                   </Box>
                 </Tooltip>
-                <Box sx={{ flex: "2 1 190px", minWidth: 0 }}>
+                <Box sx={{ flex: "2 1 190px", minWidth: 0, display: "flex", alignItems: "center", gap: 0.75 }}>
                   {item.staple ? null : item.picnic_id ? (
                     <Chip
                       size="small"
                       label={`${fmtPacks(item.packs)} × ${item.picnic_name ?? item.picnic_id}`}
                       onClick={() => setLinking(index)}
-                      onDelete={() => setIngredient(index, { picnic_id: null, picnic_name: null, packs: 1 })}
-                      sx={{ maxWidth: "100%" }}
+                      // Removed on purpose: "no product", neither copied back nor linked by the groomer.
+                      onDelete={() =>
+                        setIngredient(index, { picnic_id: null, picnic_name: null, packs: 1, link_state: "none" })
+                      }
+                      sx={{ maxWidth: "100%", minWidth: 0 }}
                     />
                   ) : (
                     <Button
@@ -290,6 +344,7 @@ const DishDialog = ({
                       Picnic-Produkt wählen
                     </Button>
                   )}
+                  {!item.staple && <LinkStateChip state={item.link_state} ready={groomerReady} />}
                 </Box>
                 <IconButton
                   size="small"
@@ -365,7 +420,11 @@ const DishDialog = ({
         packs={linked?.packs}
         onClose={() => setLinking(null)}
         onPick={(choice) => {
-          if (linking !== null) setIngredient(linking, choice);
+          if (linked && linking !== null) {
+            const changed = choice.picnic_id !== linked.picnic_id || choice.packs !== linked.packs;
+            // A person's change: the server decides the state again.
+            setIngredient(linking, changed ? { ...choice, link_state: undefined } : choice);
+          }
           setLinking(null);
         }}
       />

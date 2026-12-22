@@ -41,6 +41,8 @@ class FakePicnicClient:
         # ── checkout / ordering ──
         self.delivery_slots_raw: dict[str, Any] = {"delivery_slots": []}
         self.set_slot_calls: list[str] = []
+        self.selected_slot_id: str | None = None
+        self.take_slots = True  # False: Picnic says yes and takes another, or none
         self.checkout_start_calls: list[tuple[int, str | None]] = []
         self.checkout_start_results: list[dict[str, Any]] = []
         self.initiate_payment_calls: list[str] = []
@@ -70,6 +72,12 @@ class FakePicnicClient:
         return self.delivery_details[delivery_id]
 
     async def get_cart(self) -> dict[str, Any]:
+        cart = self._cart()
+        if self.selected_slot_id is not None:
+            cart = cart | self.delivery_slots_raw | {"selected_slot": {"slot_id": self.selected_slot_id}}
+        return cart
+
+    def _cart(self) -> dict[str, Any]:
         if self.cart_items:
             items = [
                 {"id": picnic_id, "name": picnic_id, "quantity": qty}
@@ -121,6 +129,8 @@ class FakePicnicClient:
 
     async def set_delivery_slot(self, slot_id: str) -> dict[str, Any]:
         self.set_slot_calls.append(slot_id)
+        if self.take_slots:
+            self.selected_slot_id = slot_id
         return await self.get_cart()
 
     async def checkout_start(self, mts: int, resolve_key: str | None = None) -> dict[str, Any]:

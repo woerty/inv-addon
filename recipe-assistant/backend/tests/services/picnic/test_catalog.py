@@ -119,3 +119,18 @@ async def test_get_by_ean_multiple_picks_most_recent(session: AsyncSession):
 async def test_get_product_missing_returns_none(session: AsyncSession):
     row = await get_product(session, "does-not-exist")
     assert row is None
+
+
+async def test_what_a_lookup_does_not_say_stays_known(session: AsyncSession):
+    """The GTIN lookup knows neither price nor, often, image and size."""
+    await upsert_product(session, PicnicProductData(
+        picnic_id="s1", ean=None, name="Milch", unit_quantity="1 L", image_id="img-1", last_price_cents=99))
+    await session.commit()
+    await upsert_product(session, PicnicProductData(
+        picnic_id="s1", ean="4014400900057", name="Ja! Vollmilch", unit_quantity=None, image_id=None,
+        last_price_cents=None))
+    await session.commit()
+
+    row = await get_product(session, "s1")
+    assert (row.ean, row.name) == ("4014400900057", "Ja! Vollmilch")
+    assert (row.unit_quantity, row.image_id, row.last_price_cents) == ("1 L", "img-1", 99)

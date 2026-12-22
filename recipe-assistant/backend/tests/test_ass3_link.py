@@ -4,6 +4,7 @@ format, poll round trip. HTTP to ass3 goes through httpx.MockTransport."""
 import json
 import logging
 from datetime import UTC, date, datetime, timedelta
+from pathlib import Path
 
 import httpx
 import pytest
@@ -12,9 +13,9 @@ from sqlalchemy import select
 from app.config import Settings
 from app.models.inventory import InventoryItem, StorageLocation
 from app.models.log import InventoryLog
-from app.models.picnic import PicnicProduct
+from app.models.picnic import PicnicEanLink, PicnicProduct
 from app.models.tracked_product import TrackedProduct
-from app.services import ass3_link
+from app.services import ass3_link, inventory_ops, restock_queue
 from app.services.ass3_link import (
     Ass3Link,
     _Failures,
@@ -75,7 +76,8 @@ def stub() -> Ass3Stub:
 
 
 @pytest.fixture
-async def link(stub, fake_picnic):
+async def link(stub, fake_picnic, monkeypatch):
+    monkeypatch.setattr(restock_queue, "RESTOCK_SETTLE_S", 0)
     link = Ass3Link(
         _settings(),
         session_factory=TestingSessionLocal,
@@ -155,6 +157,32 @@ def test_repeated_failure_is_logged_once(caplog):
 # ── Whitelist ──
 
 
+def test_the_whitelist_is_exactly_this(link):
+    assert set(link._commands) == {
+        "scan_in", "scan_out",
+        "item_get", "item_update", "item_delete", "item_create", "location_put", "location_delete",
+        "rule_put", "rule_delete",
+        "cart_get", "cart_set", "cart_clear", "slots_get", "slot_set", "orders_get", "import_get", "import_commit",
+        "groom_log_get", "groom_log_action", "groom_run", "cat_food_put", "cat_food_delete",
+        "cart_add", "cart_remove", "picnic_search", "refresh", "cat_feed", "cat_unfeed",
+        "plan_week", "dishes_list", "dish_get",
+        "plan_entry_add", "plan_entry_update", "plan_entry_copy", "plan_entry_delete",
+        "plan_proposals_accept", "plan_proposals_discard",
+        "needs_get", "needs_to_cart", "cart_job_get",
+    }
+    assert len(link._commands) == 41
+
+
+@pytest.mark.parametrize("doc,says", [
+    ("CLAUDE.md", "Only these {} commands run"),
+    ("recipe-assistant/README.md", "Ausgeführt werden nur diese {} Befehle"),
+])
+def test_the_docs_name_every_command(link, doc, says):
+    text = (Path(__file__).parents[3] / doc).read_text(encoding="utf-8")
+    assert says.format(len(link._commands)) in text
+    assert [command for command in link._commands if f"`{command}`" not in text] == []
+
+
 async def test_unknown_action_is_refused(link):
     result = await link.execute(_cmd("checkout"))
     assert result == {"id": "c1", "ok": False, "error": "unknown_action"}
@@ -209,9 +237,13 @@ async def test_scan_out_decrements_logs_and_restocks_like_the_scanner(link, fake
 
     assert result == {
         "id": "c1", "ok": True,
-        "data": {"barcode": "b1", "name": "Milch", "quantity": 1, "removed": 2},
+        "data": {
+            "barcode": "b1", "name": "Milch", "quantity": 1, "removed": 2,
+            "deleted": False, "replayed": False,
+        },
     }
     assert (await _row("b1")).quantity == 1
+    await link.restock_idle()
     async with TestingSessionLocal() as db:
         logs = (await db.execute(select(InventoryLog).order_by(InventoryLog.id))).scalars().all()
     assert [(log.action, log.details) for log in logs] == [
@@ -226,14 +258,18 @@ async def test_scan_out_decrements_logs_and_restocks_like_the_scanner(link, fake
 async def test_scan_out_stops_when_the_item_is_gone(link):
     await _seed_milk(2, tracked=False)
     result = await link.execute(_cmd("scan_out", {"barcode": "b1", "count": 5}))
-    assert result["data"] == {"barcode": "b1", "name": "Milch", "quantity": 0, "removed": 2}
+    assert result["data"] == {
+        "barcode": "b1", "name": "Milch", "quantity": 0, "removed": 2, "deleted": True, "replayed": False,
+    }
     assert await _row("b1") is None  # untracked: deleted like the scanner does
 
 
 async def test_scan_out_of_an_empty_tracked_row_removes_nothing(link):
     await _seed_milk(0)
     result = await link.execute(_cmd("scan_out", {"barcode": "b1", "count": 1}))
-    assert result["data"] == {"barcode": "b1", "name": "Milch", "quantity": 0, "removed": 0}
+    assert result["data"] == {
+        "barcode": "b1", "name": "Milch", "quantity": 0, "removed": 0, "deleted": False, "replayed": False,
+    }
     assert (await _row("b1")).quantity == 0
 
 
@@ -273,7 +309,7 @@ async def test_picnic_commands_without_picnic_configured(stub, fake_picnic):
 
 async def test_picnic_commands_are_rate_limited(link, monkeypatch):
     monkeypatch.setattr(ass3_link, "PICNIC_COMMANDS_PER_WINDOW", 2)
-    results = [await link.execute(_cmd("picnic_search", {"q": "milch"})) for _ in range(3)]
+    results = [await link.execute(_cmd("picnic_search", {"q": q})) for q in ("milch", "brot", "eier")]
     assert [r["ok"] for r in results] == [True, True, False]
     assert results[2]["error"] == "rate_limited"
 
@@ -307,6 +343,7 @@ def test_cart_payload_reads_items_total_and_selected_slot():
                 "items": [
                     {
                         "id": "s100", "name": "Ja! Vollmilch 1 L", "price": 99,
+                        "unit_quantity": "1 L", "image_ids": ["abc"],
                         "decorators": [{"type": "QUANTITY", "quantity": 2}],
                     }
                 ],
@@ -319,14 +356,24 @@ def test_cart_payload_reads_items_total_and_selected_slot():
         ],
     }
     assert cart_payload(raw) == {
-        "items": [{"picnic_id": "s100", "name": "Ja! Vollmilch 1 L", "count": 2, "price_cents": 99}],
+        "items": [{
+            "picnic_id": "s100", "name": "Ja! Vollmilch 1 L", "unit_quantity": "1 L", "count": 2,
+            "price_cents": 99, "deliverable": True,
+            "image_url": "https://storefront-prod.de.picnicinternational.com/static/images/abc/small.png",
+        }],
         "total_cents": 198,
-        "slot": {"start": "2026-10-06T18:00:00+02:00", "end": "2026-10-06T19:00:00+02:00"},
+        "slot": {
+            "id": "slot-2", "start": "2026-10-06T18:00:00+02:00", "end": "2026-10-06T19:00:00+02:00",
+        },
     }
     assert cart_payload({"items": []})["slot"] is None
 
 
 # ── Snapshot ──
+
+SNAPSHOT_KEYS = {
+    "at", "inventory", "locations", "rules", "history", "cat_feedings", "cat_foods", "meals", "groomer_open",
+}
 
 
 async def test_snapshot_payload_shape():
@@ -353,17 +400,18 @@ async def test_snapshot_payload_shape():
 
         snapshot = await build_snapshot(db)
 
-    assert set(snapshot) == {"at", "inventory", "rules", "history", "cat_feedings", "cat_foods"}
+    assert set(snapshot) == SNAPSHOT_KEYS
     assert datetime.fromisoformat(snapshot["at"]).tzinfo is not None
     assert snapshot["inventory"] == [
         {
             "barcode": "EIGEN-1", "name": "Marmelade", "quantity": 1, "category": "Eigene Produkte",
-            "location": None, "expiration_date": None, "image_url": None,
+            "location": None, "expiration_date": None, "image_url": None, "pinned": False,
         },
         {
             "barcode": "4014400900057", "name": "Milch", "quantity": 2, "category": "Milchprodukte",
             "location": "Kühlschrank", "expiration_date": "2026-10-08",
             "image_url": "https://storefront-prod.de.picnicinternational.com/static/images/img-100/small.png",
+            "pinned": False,
         },
     ]
     assert snapshot["rules"] == [
@@ -372,6 +420,23 @@ async def test_snapshot_payload_shape():
             "min_quantity": 2, "restock_quantity": 6, "picnic_id": "s100", "current": 2,
         }
     ]
+
+
+async def test_snapshot_carries_pins_and_places():
+    async with TestingSessionLocal() as db:
+        db.add_all([
+            StorageLocation(id=1, name="Kühlschrank"),
+            StorageLocation(id=2, name="Keller"),  # empty
+            InventoryItem(barcode="b1", name="Milch", quantity=2, storage_location_id=1, is_pinned=True),
+            InventoryItem(barcode="b2", name="Salz", quantity=1),
+            TrackedProduct(barcode="b1", picnic_id="s100", name="Milch", min_quantity=2, target_quantity=6),
+        ])
+        await db.commit()
+        snapshot = await build_snapshot(db)
+    assert {i["barcode"]: i["pinned"] for i in snapshot["inventory"]} == {"b1": True, "b2": False}
+    assert snapshot["locations"] == [{"id": 2, "name": "Keller"}, {"id": 1, "name": "Kühlschrank"}]
+    [rule] = snapshot["rules"]  # here the target keeps its old name
+    assert (rule["restock_quantity"], "target_quantity" in rule) == (6, False)
 
 
 async def test_snapshot_rule_current_counts_linked_eans_like_restock():
@@ -405,6 +470,20 @@ async def test_snapshot_rule_current_counts_linked_eans_like_restock():
     assert current == restock_view
 
 
+async def test_snapshot_counts_a_row_below_zero_as_empty():
+    """As the commands' answers do: the apps send back what they have seen."""
+    await _seed_milk(-1)
+    async with TestingSessionLocal() as db:
+        db.add_all([
+            InventoryItem(barcode="b9", name="Milch, andere Packung", quantity=3),
+            PicnicEanLink(ean="b9", picnic_id="s100"),
+        ])
+        await db.commit()
+        snapshot = await build_snapshot(db)
+    assert {i["barcode"]: i["quantity"] for i in snapshot["inventory"]} == {"b1": 0, "b9": 3}
+    assert snapshot["rules"][0]["current"] == 3
+
+
 async def test_refresh_pushes_cart_and_orders(link, stub, fake_picnic):
     fake_picnic.deliveries_summary = [{"delivery_id": "del-1", "status": "CURRENT"}]
 
@@ -412,7 +491,7 @@ async def test_refresh_pushes_cart_and_orders(link, stub, fake_picnic):
 
     assert result == {"id": "c1", "ok": True, "data": {}}
     [snapshot] = stub.snapshots
-    assert set(snapshot) == {"at", "inventory", "rules", "history", "cat_feedings", "cat_foods", "cart", "orders"}
+    assert set(snapshot) == SNAPSHOT_KEYS | {"cart", "orders"}
     assert snapshot["cart"] == {"items": [], "total_cents": 0, "slot": None}
     assert snapshot["orders"] == [
         {
@@ -431,13 +510,29 @@ async def test_snapshot_leaves_picnic_out_when_not_logged_in(link, stub, fake_pi
 
     fake_picnic.get_cart = reauth
     await link.push_snapshot(picnic=True)
-    assert set(stub.snapshots[0]) == {"at", "inventory", "rules", "history", "cat_feedings", "cat_foods"}
+    assert set(stub.snapshots[0]) == SNAPSHOT_KEYS
 
 
 async def test_fingerprint_changes_with_inventory(link):
     before = await link._fingerprint()
     await _seed_milk(3)
     assert await link._fingerprint() != before
+
+
+async def test_removing_a_place_changes_the_fingerprint(link):
+    """The page removes one without touching a row of the inventory."""
+    seen = [await link._fingerprint()]
+    async with TestingSessionLocal() as db:
+        db.add_all([StorageLocation(id=1, name="Keller"), StorageLocation(id=2, name="Küche")])
+        await db.commit()
+        seen.append(await link._fingerprint())
+        (await db.get(StorageLocation, 2)).name = "Vorrat"
+        await db.commit()
+        seen.append(await link._fingerprint())
+        await db.delete(await db.get(StorageLocation, 1))
+        await db.commit()
+        seen.append(await link._fingerprint())
+    assert len(set(seen)) == 4
 
 
 # ── Poll round trip ──
@@ -456,7 +551,8 @@ async def test_poll_runs_commands_in_order_and_posts_results(link, stub, fake_pi
     assert stub.auth == {"Bearer tok"}
     assert [(r["id"], r["ok"]) for r in stub.results] == [("c1", True), ("c2", True), ("c3", False)]
     assert stub.results[1]["data"]["items"] == [
-        {"picnic_id": "s200", "name": "s200", "count": 2, "price_cents": None}
+        {"picnic_id": "s200", "name": "s200", "unit_quantity": None, "count": 2,
+         "price_cents": None, "image_url": None, "deliverable": True}
     ]
     assert fake_picnic.added_products == [("s200", 2)]
     # The cart change is pushed right away, with the cart.
@@ -536,8 +632,8 @@ async def test_run_pushes_at_startup_and_survives_failures(monkeypatch):
         with pytest.raises(asyncio.CancelledError):
             await task
 
-    assert set(snapshots[0]) == {"at", "inventory", "rules", "history", "cat_feedings", "cat_foods", "cart", "orders"}
-    assert set(snapshots[-1]) == {"at", "inventory", "rules", "history", "cat_feedings", "cat_foods"}
+    assert set(snapshots[0]) == SNAPSHOT_KEYS | {"cart", "orders"}
+    assert set(snapshots[-1]) == SNAPSHOT_KEYS
     # Poll: 5 s, then doubled to 10 s; push: 5 s once.
     assert sorted(w for w in waits if w in (5, 10, 20)) == [5, 5, 10]
     assert link._http.is_closed
@@ -658,6 +754,7 @@ async def test_every_inventory_change_records_name_and_quantities(client):
 async def test_restock_entry_records_rule_name_and_stock(link, fake_picnic):
     await _seed_milk(3)  # rule: min 2, target 5
     await link.execute(_cmd("scan_out", {"barcode": "b1", "count": 2}))
+    await link.restock_idle()
     entry = next(h for h in await _history() if h["action"] == "restock_auto")
     assert (entry["name"], entry["quantity_before"], entry["quantity_after"]) == ("Ja! Vollmilch 1 L", None, 1)
 
@@ -670,15 +767,18 @@ async def test_restock_entry_records_rule_name_and_stock(link, fake_picnic):
         ("quantity: 0 → -1", (0, -1)),
         ("qty → 3", (None, 3)),
         ("qty→1, cart delta=4", (None, 1)),
+        ("qty→1, list qty=4", (None, 1)),
+        ("expiration_date: — → 2026-12-27", (None, None)),
         ("removed last item", (None, 0)),
         ("new item", (0, 1)),
         ("re-lookup: Milch 1 L → Milch 3", (None, None)),
+        ("name: Tee → qty → 7", (None, None)),  # whatever somebody calls it
         ("name: Marmelade", (None, None)),
         (None, (None, None)),
     ],
 )
 def test_quantities_from_details(details, expected):
-    assert ass3_link.quantities_from_details(details) == expected
+    assert inventory_ops.quantities_from_details(details) == expected
 
 
 @pytest.mark.skipif(

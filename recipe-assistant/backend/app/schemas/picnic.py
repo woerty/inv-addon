@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import date, datetime
 from typing import Literal
 
-from pydantic import BaseModel, model_validator
+from pydantic import BaseModel, Field, model_validator
 
 
 # --- Status ---
@@ -170,6 +170,8 @@ class PendingOrder(BaseModel):
     eta_start: datetime | None = None
     eta_end: datetime | None = None
     delivered_at: datetime | None = None
+    # False: Picnic wouldn't say what is in it (only with `keep_unread`).
+    details_read: bool = Field(default=True, exclude=True)
 
 
 class PendingOrdersResponse(BaseModel):

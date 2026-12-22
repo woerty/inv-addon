@@ -20,7 +20,7 @@ class TrackedProduct(Base):
     __tablename__ = "tracked_products"
 
     barcode: Mapped[str] = mapped_column(String, primary_key=True)
-    picnic_id: Mapped[str] = mapped_column(String, nullable=False)
+    picnic_id: Mapped[str] = mapped_column(String, nullable=False, index=True)
     name: Mapped[str] = mapped_column(String, nullable=False)
     min_quantity: Mapped[int] = mapped_column(Integer, nullable=False)
     target_quantity: Mapped[int] = mapped_column(Integer, nullable=False)

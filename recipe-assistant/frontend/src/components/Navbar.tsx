@@ -1,6 +1,7 @@
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import {
   AppBar,
+  Badge,
   Box,
   Drawer,
   IconButton,
@@ -23,16 +24,27 @@ import PeopleIcon from "@mui/icons-material/People";
 import PetsIcon from "@mui/icons-material/Pets";
 import StorefrontIcon from "@mui/icons-material/Storefront";
 import LoginIcon from "@mui/icons-material/Login";
+import AutoFixHighIcon from "@mui/icons-material/AutoFixHigh";
 import { useNavigate, useLocation } from "react-router-dom";
 import { usePicnicStatus } from "../hooks/usePicnic";
+import { useGroomerBadge } from "../hooks/useGroomer";
 import { useRefresh } from "./RefreshProvider";
 
-const NAV_ITEMS = [
+interface NavItem {
+  path: string;
+  label: string;
+  icon: ReactNode;
+  /** Count shown on the icon; 0 or none hides it. */
+  badge?: number;
+}
+
+const NAV_ITEMS: NavItem[] = [
   { path: "/", label: "Inventar", icon: <InventoryIcon /> },
   { path: "/dashboard", label: "Dashboard", icon: <DashboardIcon /> },
   { path: "/scan", label: "Scannen", icon: <QrCodeScannerIcon /> },
   { path: "/planner", label: "Wochenplan", icon: <CalendarMonthIcon /> },
   { path: "/recipes", label: "Rezepte", icon: <RestaurantIcon /> },
+  { path: "/pflege", label: "Pflege", icon: <AutoFixHighIcon /> },
   { path: "/chat", label: "Chat", icon: <ChatIcon /> },
   { path: "/persons", label: "Personen", icon: <PeopleIcon /> },
   { path: "/cats", label: "Katzen", icon: <PetsIcon /> },
@@ -44,9 +56,11 @@ const Navbar = () => {
   const location = useLocation();
   const { status } = usePicnicStatus();
   const { refreshAll, refreshing, canRefresh } = useRefresh();
+  // Groomer entries that wait for a person.
+  const groomer = useGroomerBadge();
 
-  const navItems = [
-    ...NAV_ITEMS,
+  const navItems: NavItem[] = [
+    ...NAV_ITEMS.map((item) => (item.path === "/pflege" ? { ...item, badge: groomer.open } : item)),
     ...(status?.enabled
       ? [
           { path: "/picnic", label: "Picnic", icon: <StorefrontIcon /> },
@@ -74,7 +88,10 @@ const Navbar = () => {
           <IconButton
             color="inherit"
             edge="start"
-            onClick={() => setDrawerOpen(true)}
+            onClick={() => {
+              setDrawerOpen(true);
+              groomer.refresh();
+            }}
             sx={{ mr: 2 }}
           >
             <MenuIcon />
@@ -132,7 +149,11 @@ const Navbar = () => {
                   },
                 }}
               >
-                <ListItemIcon>{item.icon}</ListItemIcon>
+                <ListItemIcon>
+                  <Badge badgeContent={item.badge} color="warning" max={99}>
+                    {item.icon}
+                  </Badge>
+                </ListItemIcon>
                 <ListItemText primary={item.label} />
               </ListItemButton>
             ))}

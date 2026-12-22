@@ -1,3 +1,6 @@
+from app.services.groomer import runner
+
+
 async def test_create_custom_product_generates_eigen_barcode(client):
     resp = await client.post("/api/inventory/custom", json={"name": "Banane"})
     assert resp.status_code == 201
@@ -89,3 +92,13 @@ async def test_toggle_include_in_sheet(client):
     listing = await client.get("/api/inventory/")
     item = next(i for i in listing.json() if i["barcode"] == "1234567890123")
     assert item["include_in_sheet"] is False
+
+
+async def test_a_new_custom_product_requests_a_groomer_run(client, monkeypatch):
+    reasons: list[str] = []
+    monkeypatch.setattr(runner, "request_run", reasons.append)
+
+    resp = await client.post("/api/inventory/custom", json={"name": "Apfelmus", "quantity": 1})
+
+    assert resp.status_code == 201
+    assert reasons == ["custom"]   # its category, and maybe a "gilt als"

@@ -1,6 +1,6 @@
 {
   "name": "Recipe Assistant",
-  "version": "2.63",
+  "version": "2.68",
   "slug": "recipe_assistant",
   "description": "Rezept- und Chat-Assistent mit Claude AI und Inventarverwaltung",
   "url": "https://github.com/woerty/inv-addon",
@@ -26,7 +26,8 @@
     "picnic_country_code": "DE",
     "scanner_token": "",
     "ass3_url": "",
-    "ass3_token": ""
+    "ass3_token": "",
+    "groomer_enabled": true
   },
   "schema": {
     "anthropic_api_key": "password",
@@ -36,6 +37,7 @@
     "picnic_country_code": "str?",
     "scanner_token": "password?",
     "ass3_url": "str?",
-    "ass3_token": "password?"
+    "ass3_token": "password?",
+    "groomer_enabled": "bool?"
   }
 }

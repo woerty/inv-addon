@@ -10,16 +10,18 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Callable
+from functools import partial
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import async_session
+from app.services.groomer import runner
 from app.services.picnic.client import (
     PicnicClientProtocol,
     PicnicNotConfigured,
     PicnicReauthRequired,
-    get_picnic_client,
 )
+from app.services.picnic.pacing import picnic_for
 from app.services.restock import ReconcileSummary, reconcile_all
 
 log = logging.getLogger("restock.schedule")
@@ -30,7 +32,7 @@ INTERVAL_S = 4 * 60 * 60
 
 async def run_reconcile_once(
     session_factory: Callable[[], AsyncSession] = async_session,
-    client_factory: Callable[[], PicnicClientProtocol] = get_picnic_client,
+    client_factory: Callable[[], PicnicClientProtocol] = partial(picnic_for, "restock"),
 ) -> ReconcileSummary | None:
     """One reconcile in its own session. Never raises: a failed run is rolled
     back and logged, the next one retries. EAN links survive a failure:
@@ -39,6 +41,7 @@ async def run_reconcile_once(
         try:
             summary = await reconcile_all(db, client_factory())
             await db.commit()
+            runner.request_run("restock")  # new GTIN misses are new "gilt als" cases
             return summary
         except (PicnicNotConfigured, PicnicReauthRequired) as e:
             log.warning("Scheduled reconcile skipped: %s", type(e).__name__)

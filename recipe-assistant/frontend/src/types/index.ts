@@ -420,6 +420,11 @@ export interface DashboardProductDetail {
 
 export type MealSlot = "frueh" | "mittag" | "abend";
 
+/** Who linked an ingredient's Picnic product: "new" waits for the groomer,
+ *  "auto" and "unsure" are the groomer's (unsure: please check), "manual" a
+ *  person's, "none" no product wanted or found. */
+export type LinkState = "new" | "auto" | "unsure" | "manual" | "none";
+
 export interface DishIngredientInput {
   name: string;
   amount: string;
@@ -429,6 +434,11 @@ export interface DishIngredientInput {
   picnic_name: string | null;
   /** Packs of the Picnic product one batch of the dish uses. */
   packs: number;
+  /** Sent back as loaded, except after an edit: left out once a person changes
+   *  the name, product or packs (the server decides again), "new" when only the
+   *  amount of an automatic link changed (the groomer estimates the packs
+   *  again), "none" when the product was removed (nobody links it again). */
+  link_state?: LinkState;
 }
 
 export interface DishIngredient extends DishIngredientInput {
@@ -512,6 +522,11 @@ export interface NeedItem {
   missing: number;
   uses: NeedUse[];
   similar_stock: StockHint[];
+  /** An ingredient counted here was linked by the groomer, which asks to check it. */
+  unsure: boolean;
+  /** Rows already in `stock` that count as this product (REWE carrots for
+   *  Picnic carrots): they explain the number, they do not add to it. */
+  equivalent_stock: StockHint[];
 }
 
 export interface UnlinkedNeed {
@@ -520,6 +535,9 @@ export interface UnlinkedNeed {
   amounts: string[];
   uses: NeedUse[];
   similar_stock: StockHint[];
+  /** The groomer will still look for a product (one of the ingredients is
+   *  `new`); false when it gave up or a person removed the product. */
+  auto_pending: boolean;
 }
 
 export interface NeedsResponse {
@@ -553,4 +571,68 @@ export interface PlannerAssistantResponse {
   removed: number;
   new_dishes: number;
   skipped: string[];
+}
+
+// ── Groomer ("Pflege") ────────────────────────────────────────────
+
+export interface GroomLogEntry {
+  id: number;
+  /** UTC, ending in "Z". */
+  created_at: string;
+  /** Identifier, for the icon: entry_dish, ingredient_link, equivalent,
+   *  inventory_name, inventory_categories. */
+  kind: string;
+  /** Identifier, not for display. */
+  target: string;
+  /** Display text, German. */
+  summary: string;
+  reason: string;
+  status: "applied" | "suggested" | "undone" | "dismissed";
+  /** The groomer was not sure: an applied change asks to be checked. */
+  unsure: boolean;
+  can_undo: boolean;
+  can_accept: boolean;
+}
+
+export type GroomLogAction = "undo" | "accept" | "dismiss";
+
+export interface GroomTaskResult {
+  done: number;
+  changed: number;
+  suggested: number;
+  more: boolean;
+  /** German sentence, shown as it is. */
+  error: string | null;
+}
+
+export interface GroomRun {
+  started_at: string;
+  /** null while the run is still going. */
+  finished_at: string | null;
+  /** German sentence, shown as it is. */
+  error: string | null;
+  /** Tasks that ran; a missing one did not run. Keys as in `backlog`. */
+  tasks: Record<string, GroomTaskResult>;
+  /** Enough Picnic searches for now: the rest of that work follows by itself. */
+  picnic_waiting: boolean;
+}
+
+export interface GroomerStatus {
+  enabled: boolean;
+  /** There is a key for Claude; without one almost nothing happens by itself. */
+  has_key: boolean;
+  running: boolean;
+  /** null before the first run since the add-on started. */
+  last_run: GroomRun | null;
+  /** What each task would look at now: unknown, entries, ingredients,
+   *  equivalents, inventory. Above 0 is normal, not an error. */
+  backlog: Record<string, number>;
+  /** Log entries that wait for a person. */
+  open: number;
+}
+
+export interface GroomerRunResponse {
+  started: boolean;
+  /** Only when not started; German, shown as it is. */
+  message?: string;
 }

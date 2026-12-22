@@ -4,9 +4,21 @@ from app.services.picnic.matching import (
     MatchCandidate,
     compute_match_suggestions,
     confidence_tier,
+    ingredient_key,
     normalize_name,
     parse_unit_quantity,
 )
+
+
+@pytest.mark.parametrize("one, other, same", [
+    ("Weißkohl", "weisskohl", True),
+    ("WEISSWEIN", "Weißwein", True),
+    ("Creme  fraîche", "creme fraîche", True),
+    ("Käse", "Kase", False),
+    ("Milch 3,5 %", "Milch", False),
+])
+def test_ingredient_key_ignores_case_and_spaces_only(one, other, same):
+    assert (ingredient_key(one) == ingredient_key(other)) is same
 
 
 class TestNormalizeName:

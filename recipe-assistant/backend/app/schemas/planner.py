@@ -28,6 +28,9 @@ class IngredientIn(BaseModel):
     picnic_id: str | None = None
     picnic_name: str | None = None
     packs: float = Field(default=1.0, gt=0, le=50)
+    #: Who linked the product, as the dish form got it: "auto", "unsure",
+    #: "manual", "none" (no product wanted) or "new"; None = not said.
+    link_state: str | None = None
 
     _name = field_validator("name")(_stripped)
 
@@ -45,6 +48,9 @@ class IngredientOut(BaseModel):
     picnic_id: str | None
     picnic_name: str | None
     packs: float
+    #: "new" (open for the groomer), "auto", "unsure" (groomer, please check),
+    #: "manual" (a person) or "none" (no product wanted or found).
+    link_state: str
 
     model_config = {"from_attributes": True}
 
@@ -163,6 +169,11 @@ class NeedItem(BaseModel):
     uses: list[NeedUse]
     #: Stock that sounds like the ingredient but is another product.
     similar_stock: list[StockHint] = []
+    #: An ingredient counted here was linked by the groomer, which asks to check it.
+    unsure: bool = False
+    #: Rows in `stock` that count as this product through a groomer's "counts
+    #: as" link (REWE carrots for Picnic carrots).
+    equivalent_stock: list[StockHint] = []
 
 
 class UnlinkedNeed(BaseModel):
@@ -173,6 +184,10 @@ class UnlinkedNeed(BaseModel):
     amounts: list[str]
     uses: list[NeedUse]
     similar_stock: list[StockHint] = []
+    #: The groomer will still look for a product: at least one of these
+    #: ingredients is `new`. False when all are `none` (nothing found, or a
+    #: person removed the product).
+    auto_pending: bool = False
 
 
 class NeedsResponse(BaseModel):

@@ -1,7 +1,9 @@
 """Auto-restock service: keeps tracked products topped up in the Picnic cart.
 
-Two entry points:
-- check_and_enqueue runs on every inventory decrement for the affected rule.
+Two ways in:
+- app.services.restock_queue tops up the rule of one barcode, with `shortage`
+  and `add_missing`: in the background, after something was taken out, a backup
+  was read in or a rule was made or changed.
 - reconcile_all re-checks every rule (periodically, and on demand), which
   catches what a decrement never triggers: rules whose product is scanned
   under another EAN than the rule's, adds Picnic refused, rules created or
@@ -23,11 +25,12 @@ from rapidfuzz import fuzz
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.models.inventory import InventoryItem
 from app.models.log import InventoryLog
 from app.models.picnic import PicnicDeliveryImport
 from app.models.tracked_product import TrackedProduct
 from app.services.picnic.cart import _parse_cart_quantities
-from app.services.picnic.client import PicnicClientProtocol
+from app.services.picnic.client import PicnicClientProtocol, is_about_the_product
 from app.services.picnic.ean_links import (
     link_ean,
     linked_quantity,
@@ -37,15 +40,20 @@ from app.services.picnic.ean_links import (
 )
 from app.services.picnic.import_flow import _flatten_delivery_items, _parse_delivery_time
 from app.services.picnic.matching import normalize_name
+from app.services.picnic.pacing import one_turn
 
 log = logging.getLogger("restock")
 
 # Reading the cart and adding the deficit must not interleave between a
 # decrement and a reconcile run, or both add the same deficit. One uvicorn
-# worker, so process-local locks are enough.
+# worker, so process-local locks are enough. Whoever has it waits for slots of
+# the Picnic pacer, so nobody may wait for it in a slot; the locks in the
+# database are taken after both, see ean_links.pair_ean.
 restock_lock = asyncio.Lock()
-# One reconcile at a time (scheduler vs. "Jetzt prüfen"); it is also the
-# only writer of picnic_ean_links, so links never race on insert.
+# One reconcile at a time (scheduler vs. "Jetzt prüfen"): two would ask Picnic
+# about the same EANs, and a burst of lookups gets the account blocked. The
+# links need no lock from here: whoever writes one, takes its row with
+# ean_links.link_for_update.
 reconcile_lock = asyncio.Lock()
 
 # A delivered order stays "on its way" until it is booked into the
@@ -108,6 +116,14 @@ async def _cart_and_incoming(
     return cart, await _incoming(db, client)
 
 
+async def _add_to_cart(client: PicnicClientProtocol, picnic_id: str, count: int) -> None:
+    """Add to the cart; nobody may reckon with the cart they read before."""
+    from app.services import plan_ops  # it imports this module
+
+    with plan_ops.changing_cart():
+        await client.add_product(picnic_id, count=count)
+
+
 def _log_restock(db: AsyncSession, rule: TrackedProduct, current: int, delta: int) -> None:
     # Logged under the rule's barcode: the dashboard prices restocks by
     # joining log.barcode to TrackedProduct.barcode.
@@ -123,76 +139,116 @@ def _log_restock(db: AsyncSession, rule: TrackedProduct, current: int, delta: in
     )
 
 
-async def check_and_enqueue(
-    db: AsyncSession,
-    barcode: str,
-    new_quantity: int,
-    *,
-    tracked: TrackedProduct | None = None,
-    picnic_client: PicnicClientProtocol | None = None,
-) -> RestockResult | None:
-    """After `barcode` dropped to `new_quantity`, top up its rule in the cart.
+async def shortage(db: AsyncSession, barcode: str) -> tuple[TrackedProduct, int] | None:
+    """The rule of `barcode` and its stock, when that is below the rule's minimum.
+    Both as they are by now, whatever the session knows from before; plain reads."""
+    rule = await rule_for_barcode(db, barcode)
+    if rule is not None:
+        rule = await db.get(TrackedProduct, rule.barcode, populate_existing=True)
+    if rule is None:
+        return None
+    # A pack counts by its own barcode as well: its link may not be stored yet.
+    own = await db.scalar(select(InventoryItem.quantity).where(InventoryItem.barcode == barcode)) or 0
+    current = own + await linked_quantity(db, rule, exclude_barcode=barcode)
+    return (rule, current) if current < rule.min_quantity else None
 
-    The rule is found by barcode or, failing that, through the barcode's
-    stored Picnic link (no live lookup on this path; the reconcile links new
-    EANs). Stock counts `new_quantity` plus every other linked row. If the
-    cart or what's on its way can't be read, nothing is added: a blind add
-    could double up, and the next reconcile run retries.
 
-    The caller owns the transaction; this function does not commit. Pass
-    `tracked` if the caller already loaded the rule.
+class CartUnreadable(Exception):
+    """The cart or what's on its way can't be read, so nothing was added."""
 
-    Returns RestockResult if items were added to the Picnic cart, else None.
+
+class _AtPicnic:
+    """What the household has at Picnic already: the cart and what is on its way."""
+
+    def __init__(self) -> None:
+        self._cart: dict[str, int] = {}
+        self._incoming: dict[str, int] = {}
+        #: plan_ops.cart_generation() of this cart: with another one, somebody has changed it.
+        self._generation = -1
+
+    async def read(self, db: AsyncSession, client: PicnicClientProtocol) -> None:
+        from app.services import plan_ops  # it imports this module
+
+        generation = plan_ops.cart_generation()
+        self._cart, self._incoming = await _cart_and_incoming(db, client)
+        self._generation = generation
+
+    async def read_if_changed(self, db: AsyncSession, client: PicnicClientProtocol) -> None:
+        """The deliveries as well: an order takes from the one to the other."""
+        from app.services import plan_ops
+
+        if self._generation != plan_ops.cart_generation():
+            try:
+                await self.read(db, client)
+            except Exception as exc:
+                raise CartUnreadable("cart or deliveries unreadable") from exc
+
+    def missing(self, rule: TrackedProduct, current: int) -> int:
+        """Packs to buy for `rule` with `current` in stock; 0 or less: none."""
+        there = self._cart.get(rule.picnic_id, 0) + self._incoming.get(rule.picnic_id, 0)
+        return rule.target_quantity - current - there
+
+    async def add(self, client: PicnicClientProtocol, picnic_id: str, count: int) -> None:
+        try:
+            await _add_to_cart(client, picnic_id, count)
+            self._cart[picnic_id] = self._cart.get(picnic_id, 0) + count
+        finally:
+            self._generation += 1  # that was this add, which is counted
+
+
+async def _buy_missing(
+    db: AsyncSession, barcode: str, client: PicnicClientProtocol, there: _AtPicnic
+) -> tuple[TrackedProduct, int, int] | None:
+    """Add what the rule of `barcode` is short of: the rule, its stock and how much
+    was bought, or None when nothing is missing any more.
+
+    That is reckoned once there is a slot for the add. It may take minutes to get
+    one, and what somebody has deleted, lowered, scanned in or put into the cart
+    meanwhile must not be bought. The caller has reckoned before as well: a slot in
+    which nothing is asked would hold up everybody else for nothing.
+
+    Raises CartUnreadable, or what the add raised.
     """
-    if tracked is None:
-        tracked = await rule_for_barcode(db, barcode)
-    if tracked is None:
-        return None
+    async with one_turn(client, "top_up") as picnic:
+        await there.read_if_changed(db, picnic)
+        short = await shortage(db, barcode)
+        if short is None or (delta := there.missing(*short)) <= 0:
+            return None
+        rule, current = short
+        await there.add(picnic, rule.picnic_id, delta)
+    return rule, current, delta
 
-    current = new_quantity + await linked_quantity(db, tracked, exclude_barcode=barcode)
-    if current >= tracked.min_quantity:
-        return None
 
-    if not tracked.picnic_id or picnic_client is None:
-        log.warning("Cannot restock %s: no picnic_id or no client", barcode)
-        return None
+async def add_missing(
+    db: AsyncSession, barcode: str, client: PicnicClientProtocol | None
+) -> RestockResult | None:
+    """Top up the rule of `barcode`, if its stock is short.
 
-    needed = tracked.target_quantity - current
-    if needed <= 0:
+    Raises CartUnreadable, or what the add raised; is_about_the_product says
+    whether the next rule may be tried. Awaits nothing before restock_lock.
+    """
+    if client is None:
+        log.warning("Cannot restock %s: no client", barcode)
         return None
 
     async with restock_lock:
+        there = _AtPicnic()
         try:
-            cart, incoming = await _cart_and_incoming(db, picnic_client)
-        except Exception:
-            log.warning(
-                "Restock %s skipped: cart or deliveries unreadable, reconcile retries",
-                barcode,
-                exc_info=True,
-            )
+            await there.read(db, client)
+        except Exception as exc:
+            raise CartUnreadable("cart or deliveries unreadable") from exc
+        short = await shortage(db, barcode)
+        if short is None or there.missing(*short) <= 0:
+            log.info("Restock skip %s: enough at home, in the cart or on order", barcode)
             return None
-        already_in_cart = cart.get(tracked.picnic_id, 0)
-        on_order = incoming.get(tracked.picnic_id, 0)
-
-        delta = needed - already_in_cart - on_order
-        if delta <= 0:
-            log.info(
-                "Restock skip %s: need %d, already %d in cart, %d on order",
-                barcode, needed, already_in_cart, on_order,
-            )
+        bought = await _buy_missing(db, barcode, client, there)
+        if bought is None:
+            log.info("Restock skip %s: not missing any more", barcode)
             return None
 
-        try:
-            await picnic_client.add_product(tracked.picnic_id, count=delta)
-        except Exception:
-            log.exception("Failed to add %s to Picnic cart", tracked.picnic_id)
-            return None
-
-    _log_restock(db, tracked, current, delta)
-    log.info(
-        "Restock %s: added %d to Picnic cart (was %d in cart, %d on order, need %d)",
-        barcode, delta, already_in_cart, on_order, needed,
-    )
+    rule, current, delta = bought
+    _log_restock(db, rule, current, delta)
+    log.info("Restock %s: added %d to Picnic cart (%d in stock)", barcode, delta, current)
     return RestockResult(barcode=barcode, added_quantity=delta)
 
 
@@ -203,7 +259,7 @@ def _likeness(name: str, rule_name: str) -> float:
 async def _link_inventory(
     db: AsyncSession,
     client: PicnicClientProtocol,
-    rules: list[TrackedProduct],
+    rule_names: list[str],
     *,
     lookup_limit: int,
     lookup_delay_s: float,
@@ -217,7 +273,7 @@ async def _link_inventory(
     failure in the run doesn't lose it.
     """
     def best_likeness(name: str) -> float:
-        return max((_likeness(name, r.name) for r in rules), default=0.0)
+        return max((_likeness(name, rule_name) for rule_name in rule_names), default=0.0)
 
     pending = sorted(await unresolved_inventory(db), key=lambda row: -best_likeness(row[1]))
     linked = lookups = 0
@@ -231,8 +287,8 @@ async def _link_inventory(
         try:
             picnic_id = await link_ean(db, client, ean)
         except Exception:
-            # Raised before anything was written; nothing to roll back.
             log.warning("GTIN lookup for %s failed, no more lookups this run", ean, exc_info=True)
+            await db.rollback()  # storing the answer may be what failed; the links before are committed
             lookups_stopped = True
             continue
         await db.commit()
@@ -243,8 +299,8 @@ async def _link_inventory(
     return linked
 
 
-def _likely_unlinked(rule: TrackedProduct, unlinked: list[tuple[str, str]]) -> bool:
-    return any(_likeness(name, rule.name) >= LIKELY_SAME_PRODUCT for _ean, name in unlinked)
+def _likely_unlinked(rule_name: str, unlinked: list[tuple[str, str]]) -> bool:
+    return any(_likeness(name, rule_name) >= LIKELY_SAME_PRODUCT for _ean, name in unlinked)
 
 
 async def reconcile_all(
@@ -256,52 +312,58 @@ async def reconcile_all(
 ) -> ReconcileSummary:
     """Link unlinked inventory EANs, then top up every rule below its minimum.
 
-    Commits each new EAN link immediately; the restock part is left to the
-    caller's commit. Raises if the cart or the deliveries can't be read --
-    nothing is added blind. A refused add is reported in `failed` and not
-    logged as a restock; a rule with a likely-unlinked row is `skipped`.
+    Commits each new EAN link and each top-up as it goes: no change may wait
+    in an open transaction for the next request's turn at Picnic. Raises if the
+    cart or the deliveries can't be read -- nothing is added blind. A refused
+    add is reported in `failed` and not logged as a restock; a rule with a
+    likely-unlinked row is `skipped`. When Picnic can't be reached any more,
+    blocks or wants a login, the rules after that one are not tried: those
+    below their minimum are `failed` as well.
     """
     async with reconcile_lock:
         summary = ReconcileSummary()
-        rules = list(
-            (
-                await db.execute(select(TrackedProduct).order_by(TrackedProduct.created_at))
-            ).scalars().all()
-        )
+        rules = (await db.execute(
+            select(TrackedProduct.barcode, TrackedProduct.name).order_by(TrackedProduct.created_at)
+        )).all()
         summary.checked = len(rules)
         if not rules:
             return summary  # nothing to restock, don't spend lookups
         summary.resolved = await _link_inventory(
-            db, client, rules, lookup_limit=lookup_limit, lookup_delay_s=lookup_delay_s
+            db, client, [name for _, name in rules], lookup_limit=lookup_limit, lookup_delay_s=lookup_delay_s
         )
 
         unlinked = await unresolved_inventory(db)
         async with restock_lock:
-            cart, incoming = await _cart_and_incoming(db, client)
-            for rule in rules:
-                current = await linked_quantity(db, rule)
-                if current >= rule.min_quantity:
+            there = _AtPicnic()
+            await there.read(db, client)
+            gone = False
+            for barcode, _ in rules:
+                short = await shortage(db, barcode)
+                if short is None:
                     continue
-                if _likely_unlinked(rule, unlinked):
-                    summary.skipped.append(rule.name)
+                name = short[0].name
+                if _likely_unlinked(name, unlinked):
+                    summary.skipped.append(name)
                     continue
-                delta = (
-                    rule.target_quantity
-                    - current
-                    - cart.get(rule.picnic_id, 0)
-                    - incoming.get(rule.picnic_id, 0)
-                )
-                if delta <= 0:
+                if there.missing(*short) <= 0:
+                    continue
+                if gone:
+                    summary.failed.append(name)
                     continue
                 try:
-                    await client.add_product(rule.picnic_id, count=delta)
-                except Exception:
-                    log.exception("Reconcile: failed to add %s to Picnic cart", rule.picnic_id)
-                    summary.failed.append(rule.name)
+                    bought = await _buy_missing(db, barcode, client, there)
+                except Exception as exc:
+                    log.exception("Reconcile: failed to top up %s", barcode)
+                    summary.failed.append(name)
+                    # After no answer or a block don't keep knocking: that prolongs
+                    # the block, and each try may hold the lock for half a minute.
+                    gone = not is_about_the_product(exc)
                     continue
-                # Two rules can share a product (placeholder + real barcode).
-                cart[rule.picnic_id] = cart.get(rule.picnic_id, 0) + delta
+                if bought is None:
+                    continue
+                rule, current, delta = bought
                 _log_restock(db, rule, current, delta)
+                await db.commit()  # the next one waits for its turn at Picnic
                 summary.added.append((rule.name, delta))
 
     log.info(

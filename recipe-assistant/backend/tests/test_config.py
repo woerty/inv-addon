@@ -106,3 +106,24 @@ def test_missing_credentials_default_to_empty(monkeypatch, tmp_path):
 
     assert s.picnic_email == ""
     assert s.picnic_password == ""
+
+
+def test_groomer_is_on_unless_the_options_switch_it_off(monkeypatch, tmp_path):
+    _isolate_env(monkeypatch, tmp_path)
+    monkeypatch.delenv("GROOMER_ENABLED", raising=False)
+    options_file = tmp_path / "options.json"
+
+    options_file.write_text(json.dumps({"groomer_enabled": False}))
+    assert Settings.from_ha_options(options_path=options_file).groomer_enabled is False
+
+    options_file.write_text(json.dumps({}))   # an install from before the option existed
+    assert Settings.from_ha_options(options_path=options_file).groomer_enabled is True
+
+
+def test_groomer_switch_from_the_environment(monkeypatch, tmp_path):
+    _isolate_env(monkeypatch, tmp_path)
+    monkeypatch.delenv("GROOMER_ENABLED", raising=False)
+    assert Settings().groomer_enabled is True
+
+    monkeypatch.setenv("GROOMER_ENABLED", "false")
+    assert Settings().groomer_enabled is False

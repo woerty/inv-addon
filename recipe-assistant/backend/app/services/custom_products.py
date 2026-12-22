@@ -11,6 +11,8 @@ from __future__ import annotations
 import uuid
 
 CUSTOM_BARCODE_PREFIX = "EIGEN-"
+#: The other made-up ones: a Picnic product without an EAN, see tracked_products.
+SYNTHETIC_BARCODE_PREFIX = "picnic:"
 
 
 def is_custom_barcode(barcode: str) -> bool:

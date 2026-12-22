@@ -12,19 +12,28 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Callable
 from typing import Any, Literal
 
 from app.config import get_settings
 from app.services.picnic.client import (
     PicnicNotConfigured,
+    new_picnic_api,
     reset_picnic_client,
     save_token,
 )
+from app.services.picnic.pacing import pacer
 
 log = logging.getLogger("picnic.login")
 
 LoginStatus = Literal["ok", "awaiting_2fa"]
 Channel = Literal["SMS", "EMAIL"]
+
+
+async def _ask(call: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+    """One request of the sign-in, in a slot of the pacer like every other."""
+    async with pacer.slot("page.login", self_paced=True):
+        return await asyncio.to_thread(call, *args, **kwargs)
 
 
 class PicnicLoginError(Exception):
@@ -66,7 +75,7 @@ class PicnicLoginSession:
                     "PICNIC_MAIL / PICNIC_PASSWORD not set in addon config"
                 )
 
-            from python_picnic_api2 import PicnicAPI, Picnic2FARequired
+            from python_picnic_api2 import Picnic2FARequired
 
             country = settings.picnic_country_code or "DE"
             email = settings.picnic_email
@@ -75,14 +84,14 @@ class PicnicLoginSession:
             self._api = None
 
             def _do_login() -> tuple[LoginStatus, Any]:
-                api = PicnicAPI(country_code=country)
+                api = new_picnic_api(country)
                 try:
                     api.login(email, password)
                     return "ok", api
                 except Picnic2FARequired:
                     return "awaiting_2fa", api
 
-            status, api = await asyncio.to_thread(_do_login)
+            status, api = await _ask(_do_login)
 
             if status == "ok":
                 self._finalize(api)
@@ -99,7 +108,7 @@ class PicnicLoginSession:
                     "no login in progress; call start() first"
                 )
             api = self._api
-            await asyncio.to_thread(api.generate_2fa_code, channel=channel)
+            await _ask(api.generate_2fa_code, channel=channel)
 
     async def verify(self, code: str) -> None:
         async with self._lock:
@@ -112,7 +121,7 @@ class PicnicLoginSession:
             from python_picnic_api2 import Picnic2FAError
 
             try:
-                await asyncio.to_thread(api.verify_2fa_code, code)
+                await _ask(api.verify_2fa_code, code)
             except Picnic2FAError as e:
                 # Keep the session active so the user can retry with the
                 # correct code without having to redo start + send_code.

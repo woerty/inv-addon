@@ -1,5 +1,16 @@
 import pytest
 from httpx import AsyncClient
+from sqlalchemy import select
+
+from app.main import app
+from app.models.inventory import InventoryItem
+from app.models.log import InventoryLog
+from app.models.picnic import PicnicEanLink, PicnicProduct
+from app.routers.inventory import _opt_picnic_client
+from app.services import inventory_ops
+from app.services.picnic.catalog import picnic_image_url
+from tests.conftest import TestingSessionLocal
+from tests.fixtures.picnic.fake_client import FakePicnicClient
 
 
 @pytest.mark.asyncio
@@ -232,6 +243,23 @@ async def test_scan_out_ignores_token_when_unconfigured(client: AsyncClient):
     assert response.json()["status"] == "ok"
 
 
+async def test_scanning_out_an_empty_kept_row_stays_at_zero(client: AsyncClient):
+    """A row kept at 0 (an own product, or one with a rule) can't go below."""
+    barcode = (await client.post("/api/inventory/custom", json={"name": "Banane"})).json()["barcode"]
+
+    response = await client.post("/api/inventory/scan-out", json={"barcode": barcode})
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "status": "ok", "barcode": barcode, "name": "Banane", "remaining_quantity": 0, "deleted": False,
+    }
+    [item] = (await client.get("/api/inventory/")).json()
+    assert item["quantity"] == 0
+    async with TestingSessionLocal() as db:
+        actions = (await db.execute(select(InventoryLog.action))).scalars().all()
+    assert actions == ["create-custom"]
+
+
 # ---- /scan-in endpoint (scanner API contract) ----
 #
 # See docs/superpowers/specs/2026-04-05-scanner-api-design.md. Parallels
@@ -348,6 +376,184 @@ async def test_scan_in_rejects_unknown_storage_location_id(client: AsyncClient):
     # Ensure no item was created despite the failure
     inv = await client.get("/api/inventory/")
     assert not [i for i in inv.json() if i["barcode"] == "7000000000005"]
+
+
+async def test_scan_in_rejects_an_unknown_location_also_for_a_known_product(client: AsyncClient):
+    """The product would keep its own place, but the scanner's list is out of date."""
+    await client.post("/api/inventory/scan-in", json={"barcode": "7000000000008"})
+
+    response = await client.post(
+        "/api/inventory/scan-in",
+        json={"barcode": "7000000000008", "storage_location_id": 9999},
+    )
+
+    assert response.status_code == 400
+    assert response.json()["status"] == "invalid_storage_location"
+    [item] = (await client.get("/api/inventory/")).json()
+    assert item["quantity"] == 1
+
+
+async def test_scan_in_of_a_product_somebody_else_is_just_adding(client: AsyncClient, monkeypatch):
+    """Both find no row and insert one. The second counts up instead of a 500."""
+    async def lookup(barcode: str) -> dict:
+        async with TestingSessionLocal() as db:
+            db.add(InventoryItem(barcode=barcode, name="Vom anderen Scanner", quantity=1))
+            await db.commit()
+        return {"name": "Testprodukt", "category": "Testkategorie"}
+
+    monkeypatch.setattr("app.routers.inventory.lookup_barcode", lookup)
+
+    response = await client.post("/api/inventory/scan-in", json={"barcode": "7000000000009"})
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "status": "ok", "barcode": "7000000000009", "name": "Vom anderen Scanner", "quantity": 2,
+        "storage_location": None, "created": False,
+    }
+
+
+@pytest.mark.parametrize("before, source", [(None, "gtin"), ("s7", "gtin"), ("s7", "paired"), ("s100", "paired")])
+async def test_a_backfill_links_what_it_finds(client: AsyncClient, monkeypatch, before, source):
+    """Picnic knows the EAN by now, so its packs count for the product's rule.
+    This also repairs a wrong pairing that the reconcile stored before 2.66, in
+    the catalog as well, and makes a right one Picnic's word."""
+    async with TestingSessionLocal() as db:
+        db.add_all([
+            InventoryItem(barcode="4014400900057", name="Milch", quantity=1),
+            PicnicEanLink(ean="4014400900057", picnic_id=before, source=source),
+            PicnicProduct(picnic_id="s7", ean="4014400900057" if before == "s7" else None, name="Butter"),
+        ])
+        await db.commit()
+    monkeypatch.setitem(app.dependency_overrides, _opt_picnic_client, FakePicnicClient)
+    assert (await client.post("/api/inventory/backfill-images")).status_code == 200
+    async with TestingSessionLocal() as db:
+        link = await db.get(PicnicEanLink, "4014400900057")
+        assert (link.picnic_id, link.source) == ("s100", "gtin")
+        eans = dict((await db.execute(select(PicnicProduct.picnic_id, PicnicProduct.ean))).all())
+        assert eans == {"s7": None, "s100": "4014400900057"}
+
+
+async def test_backfill_images_keeps_nobody_waiting(client: AsyncClient, monkeypatch):
+    """Each request to Picnic or a barcode database may take seconds. Whoever
+    books meanwhile must get through, and what is found is kept item by item."""
+    async with TestingSessionLocal() as db:
+        db.add_all([
+            InventoryItem(barcode="b1", name="Milch", quantity=1),
+            InventoryItem(barcode="b2", name="Brot", quantity=1),
+            InventoryItem(barcode="b3", name="Salz", quantity=1),
+            InventoryItem(barcode="b4", name="Honig", quantity=1),
+            InventoryItem(barcode="b5", name="Senf", quantity=1, image_url="https://off.test/b5.jpg"),
+            PicnicProduct(picnic_id="s3", name="Salz", image_id="old"),
+            PicnicProduct(picnic_id="s9", name="Quark"),
+        ])
+        await db.commit()
+    asked = []
+
+    async def meanwhile(what: str) -> None:
+        asked.append(what)
+        async with TestingSessionLocal() as db:
+            await inventory_ops.scan_in(db, "b1", lookup=None)
+            if what == "search Salz":
+                await db.delete(await inventory_ops.item_for_update(db, "b3"))
+            await db.commit()
+
+    class Picnic(FakePicnicClient):
+        async def gtin_picnic_id(self, ean):
+            await meanwhile(f"gtin {ean}")
+            return {"b1": "s1", "b3": "s3"}.get(ean)
+
+        async def get_article(self, article_id):
+            await meanwhile(f"article {article_id}")
+            return {"id": "s1", "name": "Vollmilch"}
+
+        async def search(self, query):
+            await meanwhile(f"search {query}")
+            picnic_id = {"Vollmilch": "s1", "Salz": "s3", "Quark": "s9"}[query]
+            return [{"items": [{"id": picnic_id, "image_id": f"img-{picnic_id}", "display_price": 99}]}]
+
+    async def lookup(barcode: str) -> dict:
+        await meanwhile(f"off {barcode}")
+        if barcode == "b2":
+            raise ValueError("an HTML page instead of JSON")
+        return {"name": "x", "category": "y", "image_url": f"https://off.test/{barcode}.jpg"}
+
+    monkeypatch.setitem(app.dependency_overrides, _opt_picnic_client, lambda: Picnic())
+    monkeypatch.setattr("app.services.image_backfill.lookup_barcode", lookup)
+
+    response = await client.post("/api/inventory/backfill-images")
+
+    assert asked == [
+        "gtin b1", "article s1", "search Vollmilch", "gtin b2", "off b2", "gtin b3", "search Salz", "gtin b4", "off b4",
+        "gtin b5", "search Quark",
+    ]
+    async with TestingSessionLocal() as db:
+        items = {i.barcode: i for i in (await db.execute(select(InventoryItem))).scalars()}
+        products = {p.picnic_id: p for p in (await db.execute(select(PicnicProduct))).scalars()}
+    assert items["b1"].quantity == 1 + len(asked)
+    assert {barcode: item.image_url for barcode, item in items.items()} == {
+        "b1": picnic_image_url("img-s1"), "b2": None, "b4": "https://off.test/b4.jpg", "b5": "https://off.test/b5.jpg",
+    }
+    assert (products["s1"].ean, products["s9"].image_id, products["s9"].last_price_cents) == ("b1", "img-s9", 99)
+    assert products["s3"].image_id == "img-s3"  # known now, although b3 is gone
+    body = response.json()
+    assert body["message"] == "6 Produkte nachgeschlagen: 3 Bilder aktualisiert (Inventar: 2, Picnic-Produkte: 1)."
+    assert body["diagnostics"] == {
+        "total": 5, "inv_total": 5, "inv_updated": 2, "gtin_hit": 2, "gtin_miss": 3, "gtin_err": 0,
+        "search_match": 2, "search_no_match": 0, "search_err": 0, "off_hit": 1, "off_miss": 0,
+        "tracked_total": 1, "tracked_updated": 1,
+    }
+
+
+async def test_relookup_all_leaves_a_name_a_person_has_just_given(client: AsyncClient, monkeypatch):
+    """The databases take seconds for each barcode."""
+    async with TestingSessionLocal() as db:
+        db.add_all(
+            InventoryItem(barcode=code, name="Unbekanntes Produkt", quantity=1) for code in ("b1", "b2", "b3", "b4")
+        )
+        await db.commit()
+
+    async def lookup(barcode: str) -> dict:
+        async with TestingSessionLocal() as db:
+            if barcode == "b1":
+                (await inventory_ops.item_for_update(db, "b1")).name = "Omas Senf"
+            if barcode == "b2":
+                await db.delete(await inventory_ops.item_for_update(db, "b2"))
+            await db.commit()
+        name = "Unbekanntes Produkt" if barcode == "b3" else f"Produkt {barcode}"
+        return {"name": name, "category": "Sonstiges"}
+
+    monkeypatch.setattr("app.routers.inventory.lookup_barcode", lookup)
+
+    response = await client.post("/api/inventory/relookup-all")
+
+    assert response.json() == {"message": "1 von 4 Produkten aktualisiert.", "updated": 1}
+    async with TestingSessionLocal() as db:
+        items = {i.barcode: (i.name, i.category) for i in (await db.execute(select(InventoryItem))).scalars()}
+    assert items == {
+        "b1": ("Omas Senf", "Unbekannt"), "b3": ("Unbekanntes Produkt", "Unbekannt"), "b4": ("Produkt b4", "Sonstiges"),
+    }
+
+
+async def test_adding_a_barcode_somebody_else_is_just_adding(client: AsyncClient, monkeypatch):
+    """The scan page is no worse off than the scanner: it counts up as well."""
+    async def lookup(barcode: str) -> dict:
+        async with TestingSessionLocal() as db:
+            db.add(InventoryItem(barcode=barcode, name="Vom Scanner", quantity=1))
+            await db.commit()
+        return {"name": "Testprodukt", "category": "Testkategorie"}
+
+    monkeypatch.setattr("app.routers.inventory.lookup_barcode", lookup)
+
+    response = await client.post(
+        "/api/inventory/barcode", json={"barcode": "7000000000009", "storage_location": "Keller"}
+    )
+
+    assert response.status_code == 201
+    assert response.json() == {"message": 'Produkt "Vom Scanner" existierte bereits. Menge um 1 erhöht.'}
+    async with TestingSessionLocal() as db:
+        assert (await db.scalar(select(InventoryItem))).quantity == 2
+        [entry] = (await db.execute(select(InventoryLog))).scalars()
+    assert (entry.action, entry.quantity_before, entry.quantity_after) == ("add", 1, 2)
 
 
 @pytest.mark.asyncio

@@ -58,7 +58,10 @@ export default function PicnicStorePage() {
   }, [cartRefetch, ordersRefetch]);
   useRegisterRefresh(refreshPicnic);
 
-  const handleOrderPlaced = useCallback(async () => {
+  // Said by the page, not by the cart: that one goes away when it reloads.
+  const [orderUnclear, setOrderUnclear] = useState(false);
+  const handleOrderPlaced = useCallback(async (confirmed: boolean) => {
+    setOrderUnclear(!confirmed);
     await Promise.all([cartRefetch(), ordersRefetch()]);
     setTab(ORDERS_TAB);
   }, [cartRefetch, ordersRefetch]);
@@ -80,6 +83,12 @@ export default function PicnicStorePage() {
         <Tab label="Bestellungen" />
         <Tab label="Abos" />
       </Tabs>
+
+      {orderUnclear && (
+        <Alert severity="warning" sx={{ mb: 2 }} onClose={() => setOrderUnclear(false)}>
+          Unklar, ob die Bestellung angekommen ist. Bitte in der Picnic-App nachsehen, bevor du noch einmal bestellst.
+        </Alert>
+      )}
 
       {tab === 0 && <StoreTab cartQuantities={cartQuantities} orderQuantities={orderQuantities} inventoryQuantities={inventoryQuantities} subscribedIds={subscribedIds} onProductClick={setDetailId} />}
       {tab === 1 && <OffersTab onProductClick={setDetailId} />}

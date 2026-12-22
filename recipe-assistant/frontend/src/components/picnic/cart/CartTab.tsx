@@ -10,7 +10,6 @@ import {
   DialogContentText,
   DialogTitle,
   Divider,
-  Snackbar,
   Stack,
   Typography,
 } from "@mui/material";
@@ -18,9 +17,10 @@ import DeleteSweepIcon from "@mui/icons-material/DeleteSweep";
 import CartItemComponent from "./CartItem";
 import SlotPicker from "./SlotPicker";
 import { useDeliverySlots } from "../../../hooks/useDeliverySlots";
-import { checkout } from "../../../api/client";
+import { checkout, RequestError } from "../../../api/client";
 import type { Cart } from "../../../types";
 import { formatPrice } from "../../../utils/format";
+import { useNotification } from "../../NotificationProvider";
 
 interface CartTabProps {
   cart: Cart | null;
@@ -29,17 +29,18 @@ interface CartTabProps {
   onRemove: (picnicId: string, count: number) => Promise<void>;
   onClear: () => Promise<void>;
   onProductClick: (picnicId: string) => void;
-  onOrderPlaced?: () => void;
+  /** Picnic was asked to order; not `confirmed`: nobody knows whether it did. */
+  onOrderPlaced?: (confirmed: boolean) => void;
 }
 
 export default function CartTab({ cart, loading, onAdd, onRemove, onClear, onProductClick, onOrderPlaced }: CartTabProps) {
+  const { notify } = useNotification();
   const hasItems = !!cart && cart.items.length > 0;
   const { slots, selectedSlotId, loading: slotsLoading, select } = useDeliverySlots(hasItems);
 
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [placing, setPlacing] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [success, setSuccess] = useState(false);
 
   if (loading) {
     return <Box display="flex" justifyContent="center" py={4}><CircularProgress /></Box>;
@@ -60,12 +61,20 @@ export default function CartTab({ cart, loading, onAdd, onRemove, onClear, onPro
     setPlacing(true);
     setError(null);
     try {
-      await checkout();
+      const { status } = await checkout();
+      const confirmed = status === "FINISHED";
       setConfirmOpen(false);
-      setSuccess(true);
-      onOrderPlaced?.();
+      // Said by the app, not by this tab: the page moves on to the orders.
+      if (confirmed) notify("Bestellung aufgegeben!", "success");
+      onOrderPlaced?.(confirmed);
     } catch (e) {
-      setError(e instanceof Error ? e.message : "Bestellung fehlgeschlagen");
+      if (e instanceof RequestError && e.status === null) {
+        // The add-on may have ordered all the same.
+        setConfirmOpen(false);
+        onOrderPlaced?.(false);
+      } else {
+        setError(e instanceof Error ? e.message : "Bestellung fehlgeschlagen");
+      }
     } finally {
       setPlacing(false);
     }
@@ -121,15 +130,6 @@ export default function CartTab({ cart, loading, onAdd, onRemove, onClear, onPro
           </Button>
         </DialogActions>
       </Dialog>
-
-      <Snackbar
-        open={success}
-        autoHideDuration={5000}
-        onClose={() => setSuccess(false)}
-        anchorOrigin={{ vertical: "bottom", horizontal: "center" }}
-      >
-        <Alert severity="success" onClose={() => setSuccess(false)}>Bestellung aufgegeben!</Alert>
-      </Snackbar>
     </Box>
   );
 }

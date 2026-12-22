@@ -6,7 +6,6 @@ in one call.
 """
 from __future__ import annotations
 
-import json
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -16,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import get_db
 from app.models.cat import CatFeeding, CatFood
+from app.services import cat_foods
 from app.services.cat_log import FeedingInFuture, record_feeding
 from app.schemas.cat import (
     FeedingCreate,
@@ -47,11 +47,7 @@ def _start_of_today(now: datetime) -> datetime:
 
 
 def _food_response(food: CatFood) -> FoodResponse:
-    try:
-        amounts = [float(a) for a in json.loads(food.amounts)]
-    except (ValueError, TypeError):
-        amounts = [1.0]
-    return FoodResponse(id=food.id, name=food.name, unit=food.unit, amounts=amounts)
+    return FoodResponse(id=food.id, name=food.name, unit=food.unit, amounts=cat_foods.amounts_of(food))
 
 
 def _feeding_response(f: CatFeeding, now: datetime) -> FeedingResponse:
@@ -71,7 +67,7 @@ def _feeding_response(f: CatFeeding, now: datetime) -> FeedingResponse:
 @router.get("/status", response_model=StatusResponse)
 async def get_status(db: AsyncSession = Depends(get_db)):
     now = _utcnow()
-    foods = (await db.execute(select(CatFood).order_by(CatFood.id))).scalars().all()
+    foods = await cat_foods.all_foods(db)
     last = (
         await db.execute(
             select(CatFeeding).order_by(CatFeeding.fed_at.desc(), CatFeeding.id.desc()).limit(1)
@@ -145,51 +141,35 @@ async def delete_feeding(feeding_id: int, db: AsyncSession = Depends(get_db)):
 # ---------- foods ----------
 
 
-async def _name_taken(db: AsyncSession, name: str, except_id: int | None = None) -> bool:
-    query = select(CatFood).where(CatFood.name == name)
-    if except_id is not None:
-        query = query.where(CatFood.id != except_id)
-    return (await db.execute(query)).scalar_one_or_none() is not None
-
-
-def _clean(req: FoodRequest) -> tuple[str, str, str]:
+async def _save(db: AsyncSession, food: CatFood | None, req: FoodRequest) -> FoodResponse:
     name = req.name.strip()
     if not name:
         raise HTTPException(status_code=422, detail="Name fehlt")
-    amounts = sorted(set(req.amounts))
-    return name, req.unit.strip(), json.dumps(amounts)
+    try:
+        food = await cat_foods.save_food(db, food, name, req.unit.strip(), req.amounts)
+    except cat_foods.FoodExists:
+        raise HTTPException(status_code=409, detail=f'Futter "{name}" existiert bereits.') from None
+    await db.commit()
+    await db.refresh(food)
+    return _food_response(food)
 
 
 @router.get("/foods", response_model=list[FoodResponse])
 async def list_foods(db: AsyncSession = Depends(get_db)):
-    foods = (await db.execute(select(CatFood).order_by(CatFood.id))).scalars().all()
-    return [_food_response(f) for f in foods]
+    return [_food_response(f) for f in await cat_foods.all_foods(db)]
 
 
 @router.post("/foods", response_model=FoodResponse, status_code=201)
 async def create_food(req: FoodRequest, db: AsyncSession = Depends(get_db)):
-    name, unit, amounts = _clean(req)
-    if await _name_taken(db, name):
-        raise HTTPException(status_code=409, detail=f'Futter "{name}" existiert bereits.')
-    food = CatFood(name=name, unit=unit, amounts=amounts)
-    db.add(food)
-    await db.commit()
-    await db.refresh(food)
-    return _food_response(food)
+    return await _save(db, None, req)
 
 
 @router.put("/foods/{food_id}", response_model=FoodResponse)
 async def update_food(food_id: int, req: FoodRequest, db: AsyncSession = Depends(get_db)):
-    name, unit, amounts = _clean(req)
     food = await db.get(CatFood, food_id)
     if food is None:
         raise HTTPException(status_code=404, detail="Futter nicht gefunden")
-    if await _name_taken(db, name, except_id=food_id):
-        raise HTTPException(status_code=409, detail=f'Futter "{name}" existiert bereits.')
-    food.name, food.unit, food.amounts = name, unit, amounts
-    await db.commit()
-    await db.refresh(food)
-    return _food_response(food)
+    return await _save(db, food, req)
 
 
 @router.delete("/foods/{food_id}")
@@ -197,6 +177,6 @@ async def delete_food(food_id: int, db: AsyncSession = Depends(get_db)):
     food = await db.get(CatFood, food_id)
     if food is None:
         raise HTTPException(status_code=404, detail="Futter nicht gefunden")
-    await db.delete(food)
+    await cat_foods.delete_food(db, food)
     await db.commit()
     return {"message": f'Futter "{food.name}" gelöscht.'}

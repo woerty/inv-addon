@@ -22,6 +22,10 @@ class Settings(BaseSettings):
     )
 
     database_url: str = "postgresql+asyncpg://recipe:recipe@localhost:5432/recipe"
+    # The assistant's SQL tool reads through this read-only role (created by
+    # run.sh, SELECT on the v_* views only). Used only when database_url is
+    # Postgres; with SQLite the tool reads database_url itself.
+    assistant_database_url: str = "postgresql+asyncpg://assistant_ro:assistant_ro@localhost:5432/recipe"
     anthropic_api_key: str = ""
     openai_api_key: str = ""
     picnic_email: str = Field(default="", validation_alias=AliasChoices("PICNIC_MAIL", "PICNIC_EMAIL"))
@@ -36,6 +40,9 @@ class Settings(BaseSettings):
     # -> off. Env: ASS3_URL / ASS3_TOKEN.
     ass3_url: str = ""
     ass3_token: str = ""
+    # The groomer (app/services/groomer/runner.py) tidies the data in the
+    # background. Env: GROOMER_ENABLED; add-on option groomer_enabled.
+    groomer_enabled: bool = True
     environment: str = "development"
 
     @classmethod
@@ -51,6 +58,7 @@ class Settings(BaseSettings):
             options = json.loads(options_path.read_text())
             return cls(
                 database_url="postgresql+asyncpg://recipe:recipe@localhost:5432/recipe",
+                assistant_database_url="postgresql+asyncpg://assistant_ro:assistant_ro@localhost:5432/recipe",
                 anthropic_api_key=options.get("anthropic_api_key", ""),
                 openai_api_key=options.get("openai_api_key", ""),
                 picnic_email=options.get("picnic_email", "") or options.get("picnic_mail", ""),
@@ -59,6 +67,7 @@ class Settings(BaseSettings):
                 scanner_token=options.get("scanner_token", ""),
                 ass3_url=options.get("ass3_url") or "",
                 ass3_token=options.get("ass3_token") or "",
+                groomer_enabled=options.get("groomer_enabled") is not False,  # missing: on
                 environment="production",
             )
         return cls()

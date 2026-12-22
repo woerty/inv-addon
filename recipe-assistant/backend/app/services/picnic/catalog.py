@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+from collections.abc import Collection
 from dataclasses import dataclass
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.picnic import PicnicProduct
@@ -56,21 +57,35 @@ async def get_product_by_ean(session: AsyncSession, ean: str) -> PicnicProduct |
     return result.scalar_one_or_none()
 
 
-async def upsert_product(session: AsyncSession, data: PicnicProductData) -> PicnicProduct:
-    """Insert a new PicnicProduct or update mutable fields on an existing row.
+async def lock_products(session: AsyncSession, picnic_ids: Collection[str], eans: Collection[str]) -> None:
+    """Lock these products, and those that have one of the EANs so far, until
+    the commit (on Postgres). Always in the same order: of two who pair EANs at
+    once, neither has what the other wants. See ean_links.pair_ean."""
+    await session.execute(
+        select(PicnicProduct)
+        .where(or_(PicnicProduct.picnic_id.in_(picnic_ids), PicnicProduct.ean.in_(eans)))
+        .order_by(PicnicProduct.picnic_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
 
-    The ean field is special: if the caller passes ean=None and the row already
-    has a non-null ean, the existing ean is preserved (don't clobber learned data).
-    If the caller passes a new ean, it wins (overwrites).
+
+async def upsert_product(session: AsyncSession, data: PicnicProductData) -> PicnicProduct:
+    """Insert a new PicnicProduct or update an existing row.
+
+    None means that the caller's source does not say: a GTIN lookup knows no
+    price, a delivery no EAN. What the row has already then stays (don't clobber
+    learned data); anything else wins (overwrites).
+
+    Whoever passes an ean also writes its link: ean_links.pair_by_hand for what
+    a person says; for what Picnic does, ean_links.keep_answer does both.
     """
     existing = await get_product(session, data.picnic_id)
     if existing:
         existing.name = data.name
-        existing.unit_quantity = data.unit_quantity
-        existing.image_id = data.image_id
-        existing.last_price_cents = data.last_price_cents
-        if data.ean is not None:
-            existing.ean = data.ean
+        for column in ("ean", "unit_quantity", "image_id", "last_price_cents"):
+            if (value := getattr(data, column)) is not None:
+                setattr(existing, column, value)
         return existing
 
     row = PicnicProduct(
@@ -107,35 +122,32 @@ async def search_products(
     *,
     limit: int,
 ) -> list[PicnicSearchResult]:
-    """Free-text Picnic search, up to `limit` hits; every hit is cached in
-    picnic_products. One Picnic request. The caller commits."""
-    results: list[PicnicSearchResult] = []
-    for group in await client.search(query):
-        for item in group.get("items", []):
-            if len(results) >= limit:
-                return results
-            pid = item.get("id")
-            if not pid:
-                continue
-            name = item.get("name", "")
-            await upsert_product(
-                session,
-                PicnicProductData(
-                    picnic_id=pid,
-                    ean=None,
-                    name=name,
-                    unit_quantity=item.get("unit_quantity"),
-                    image_id=item.get("image_id"),
-                    last_price_cents=item.get("display_price"),
-                ),
-            )
-            results.append(
-                PicnicSearchResult(
-                    picnic_id=pid,
-                    name=name,
-                    unit_quantity=item.get("unit_quantity"),
-                    image_id=item.get("image_id"),
-                    price_cents=item.get("display_price"),
-                )
-            )
+    """Free-text Picnic search, up to `limit` hits in Picnic's order; every hit is
+    cached in picnic_products. One Picnic request. The caller commits."""
+    items = [item for group in await client.search(query) for item in group.get("items", [])]
+    results = [
+        PicnicSearchResult(
+            picnic_id=item["id"],
+            name=item.get("name", ""),
+            unit_quantity=item.get("unit_quantity"),
+            image_id=item.get("image_id"),
+            price_cents=item.get("display_price"),
+        )
+        for item in items
+        if item.get("id")
+    ][:limit]
+    # Written in the order of their ids: two searches at once that find the same
+    # products must not lock the rows crosswise.
+    for hit in sorted(results, key=lambda hit: hit.picnic_id):
+        await upsert_product(
+            session,
+            PicnicProductData(
+                picnic_id=hit.picnic_id,
+                ean=None,
+                name=hit.name,
+                unit_quantity=hit.unit_quantity,
+                image_id=hit.image_id,
+                last_price_cents=hit.price_cents,
+            ),
+        )
     return results

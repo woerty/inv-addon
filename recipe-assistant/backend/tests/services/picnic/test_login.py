@@ -21,7 +21,7 @@ class _FakePicnicAPI:
 
     def __init__(self, country_code: str = "DE", auth_token: str | None = None):
         self.country_code = country_code
-        self.session = SimpleNamespace(auth_token=auth_token)
+        self.session = SimpleNamespace(auth_token=auth_token, request=lambda *args, **kwargs: None)
         self.login_called = False
         self.generate_calls: list[str] = []
         self.verify_calls: list[str] = []

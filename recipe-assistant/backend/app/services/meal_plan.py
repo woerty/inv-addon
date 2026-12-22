@@ -15,10 +15,10 @@ import math
 from collections import defaultdict
 from collections.abc import Iterable
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import UTC, date, datetime
 
 from rapidfuzz import fuzz
-from sqlalchemy import delete, select, update
+from sqlalchemy import CompoundSelect, case, delete, func, select, union, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.inventory import InventoryItem
@@ -41,8 +41,9 @@ from app.schemas.planner import (
     StockHint,
     UnlinkedNeed,
 )
+from app.services.custom_products import SYNTHETIC_BARCODE_PREFIX
 from app.services.picnic.catalog import picnic_image_url
-from app.services.picnic.matching import normalize_name
+from app.services.picnic.matching import ingredient_key, normalize_name
 
 #: Name likeness (0-100) from which stock counts as "sounds like the ingredient".
 SIMILAR_STOCK = 88
@@ -53,6 +54,10 @@ MAX_SUGGESTIONS = 6
 
 class PlanError(ValueError):
     """A request the plan can't carry out; the router answers 4xx with the text."""
+
+
+class UnknownPerson(PlanError):
+    """A person id nobody in the household has."""
 
 
 # --- Plan entries ---
@@ -98,7 +103,7 @@ async def resolve_persons(db: AsyncSession, ids: Iterable[int] | None) -> list[P
         (await db.execute(select(Person).where(Person.id.in_(wanted)).order_by(Person.name))).scalars()
     )
     if len(found) != len(wanted):
-        raise PlanError("Unbekannte Person")
+        raise UnknownPerson("Unbekannte Person")
     return found
 
 
@@ -145,22 +150,33 @@ async def remove_person_from_plan(db: AsyncSession, person_id: int) -> None:
 
 
 async def _known_links(db: AsyncSession) -> dict[str, DishIngredient]:
-    """Ingredient name (normalized) -> an ingredient already linked to Picnic."""
+    """ingredient_key -> an ingredient of that name already linked to Picnic.
+
+    Not a staple: nothing is bought for it, and undoing or changing the link
+    of its name leaves its product as it is.
+    """
     rows = (
         await db.execute(
             select(DishIngredient)
-            .where(DishIngredient.picnic_id.is_not(None))
+            .where(DishIngredient.picnic_id.is_not(None), DishIngredient.staple.is_(False))
             .order_by(DishIngredient.id)
         )
     ).scalars().all()
-    return {normalize_name(row.name): row for row in rows}
+    return {ingredient_key(row.name): row for row in rows}
+
+
+#: link_state a copied link gets, by the state of the ingredient it is copied
+#: from. A person's link turns into the groomer's: undo may take the copy back.
+_COPIED_STATE = {"manual": "auto", "auto": "auto", "unsure": "unsure"}
 
 
 async def apply_dish(db: AsyncSession, dish: Dish, data: DishIn, *, autolink: bool = True) -> None:
     """Overwrite `dish` with `data`.
 
     An ingredient that comes without a Picnic product takes the one another
-    dish already uses for the same name, so a link is made once per household.
+    dish already uses for the same name, so a link is made once per household,
+    unless it comes as "none": a person removed the product on purpose.
+    Each ingredient gets its link_state; "new" ones wait for the groomer.
     """
     known = await _known_links(db) if autolink else {}
     dish.name = data.name
@@ -170,13 +186,26 @@ async def apply_dish(db: AsyncSession, dish: Dish, data: DishIn, *, autolink: bo
     ingredients = []
     for position, item in enumerate(data.ingredients):
         picnic_id, picnic_name, packs = item.picnic_id, item.picnic_name, item.packs
-        if picnic_id is None and not item.staple:
-            match = known.get(normalize_name(item.name))
-            if match is not None:
-                picnic_id, picnic_name = match.picnic_id, match.picnic_name
-                # The other dish's packs only fit when it uses the same amount.
-                if match.amount == item.amount:
-                    packs = match.packs
+        if item.staple:
+            state = "none"
+        elif picnic_id is not None:
+            # "new" with a product: the packs still wait for the groomer.
+            state = item.link_state if item.link_state in ("auto", "unsure", "manual", "new") else "manual"
+        elif item.link_state == "none":
+            # "No product" was decided (removed by hand, or nothing found): no
+            # copy from another dish, and the groomer leaves it alone.
+            state = "none"
+        elif (match := known.get(ingredient_key(item.name))) is not None:
+            picnic_id, picnic_name = match.picnic_id, match.picnic_name
+            # The other dish's packs only fit when it uses the same amount;
+            # otherwise the groomer estimates them.
+            if match.amount == item.amount:
+                packs = match.packs
+                state = _COPIED_STATE.get(match.link_state, "new")
+            else:
+                packs, state = 1.0, "new"
+        else:
+            state = "new"
         ingredients.append(
             DishIngredient(
                 position=position,
@@ -186,15 +215,22 @@ async def apply_dish(db: AsyncSession, dish: Dish, data: DishIn, *, autolink: bo
                 picnic_id=picnic_id,
                 picnic_name=picnic_name if picnic_id else None,
                 packs=packs,
+                link_state=state,
             )
         )
     dish.ingredients = ingredients
 
 
 async def delete_dish(db: AsyncSession, dish: Dish) -> None:
-    """Delete the dish; plan entries keep their title and lose the link."""
+    """Delete the dish; plan entries keep their title and lose the link.
+
+    They count as groomed: the dish was deleted on purpose, so the groomer
+    must not make it again for them. A new title reopens an entry.
+    """
     await db.execute(
-        update(MealPlanEntry).where(MealPlanEntry.dish_id == dish.id).values(dish_id=None)
+        update(MealPlanEntry)
+        .where(MealPlanEntry.dish_id == dish.id)
+        .values(dish_id=None, groomed_at=datetime.now(UTC).replace(tzinfo=None))
     )
     await db.delete(dish)
 
@@ -208,10 +244,16 @@ async def link_ingredient(
     *,
     same_name: bool,
 ) -> int:
-    """Set (or clear) the Picnic product; returns how many ingredients changed."""
+    """Set (or clear) the Picnic product by hand; returns how many ingredients changed.
+
+    A person decided, so the groomer leaves these ingredients alone from now
+    on: "manual" with a product, "none" without. Other ingredients of the same
+    name but another amount get the product and stay "new": the groomer then
+    only estimates their packs (it never takes an inherited product away).
+    """
     targets = [ingredient]
     if same_name and picnic_id is not None:
-        key = normalize_name(ingredient.name)
+        key = ingredient_key(ingredient.name)
         others = (
             await db.execute(
                 select(DishIngredient).where(
@@ -221,12 +263,15 @@ async def link_ingredient(
                 )
             )
         ).scalars().all()
-        targets += [o for o in others if normalize_name(o.name) == key]
+        targets += [o for o in others if ingredient_key(o.name) == key]
     for target in targets:
         target.picnic_id = picnic_id
         target.picnic_name = picnic_name if picnic_id else None
         if target is ingredient or target.amount == ingredient.amount:
             target.packs = packs
+            target.link_state = "manual" if picnic_id else "none"
+        else:
+            target.link_state = "new"
     return len(targets)
 
 
@@ -253,7 +298,7 @@ async def link_suggestions(db: AsyncSession, name: str) -> list[LinkSuggestion]:
 
     result: list[LinkSuggestion] = []
     seen: set[str] = set()
-    known = (await _known_links(db)).get(key)
+    known = (await _known_links(db)).get(ingredient_key(name))
     if known is not None and known.picnic_id:
         result.append(suggestion(known.picnic_id, known.picnic_name or name, True))
         seen.add(known.picnic_id)
@@ -317,30 +362,68 @@ def entry_portions(entry: MealPlanEntry) -> float:
     return float(entry.dish.servings) if entry.dish else 1.0
 
 
+#: (barcode, picnic_id) columns by which a barcode belongs to a Picnic
+#: product, strongest first: its stored EAN link, the catalog's EAN pairing,
+#: a restock rule on it; last a placeholder, which names its product itself.
+_PRODUCT_SOURCES = (
+    (PicnicEanLink.ean, PicnicEanLink.picnic_id),
+    (PicnicProduct.ean, PicnicProduct.picnic_id),
+    (TrackedProduct.barcode, TrackedProduct.picnic_id),
+    (InventoryItem.barcode, case((
+        InventoryItem.barcode.startswith(SYNTHETIC_BARCODE_PREFIX),
+        func.substr(InventoryItem.barcode, len(SYNTHETIC_BARCODE_PREFIX) + 1),
+    ))),
+)
+
+
+async def picnic_id_by_barcode(
+    db: AsyncSession, picnic_ids: Iterable[str] | None = None
+) -> dict[str, str]:
+    """The Picnic product each barcode belongs to; with `picnic_ids`, only these products.
+
+    A barcode belongs to a product through its stored EAN link, the catalog's
+    EAN pairing, or a restock rule on it -- the same sources the restock uses. What a
+    delivery brought without an EAN belongs to the product it is named after.
+    To one only, whichever products are asked about: the catalog may still pair
+    milk with what is linked to butter.
+    """
+    if picnic_ids is None:
+        return await _owners(db)
+    ids = set(picnic_ids)
+    # Everything any source knows about the barcodes that one of them pairs with these.
+    asked = union(*(
+        select(barcode_column).where(picnic_column.in_(ids), barcode_column.is_not(None))
+        for barcode_column, picnic_column in _PRODUCT_SOURCES
+    ))
+    owners = await _owners(db, asked)
+    return {barcode: picnic_id for barcode, picnic_id in owners.items() if picnic_id in ids}
+
+
+async def _owners(db: AsyncSession, barcodes: CompoundSelect | list[str] | None = None) -> dict[str, str]:
+    """picnic_id_by_barcode for these barcodes, or for all."""
+    owners: dict[str, str] = {}
+    for barcode_column, picnic_column in _PRODUCT_SOURCES:  # earlier sources win
+        query = select(barcode_column, picnic_column).where(
+            picnic_column.is_not(None), barcode_column.is_not(None)
+        )
+        if barcodes is not None:
+            query = query.where(barcode_column.in_(barcodes))
+        if barcode_column is PicnicProduct.ean:  # may be several, see catalog.get_product_by_ean
+            query = query.order_by(PicnicProduct.last_seen.desc())
+        for barcode, picnic_id in (await db.execute(query)).all():
+            owners.setdefault(barcode, picnic_id)
+    return owners
+
+
 async def stock_by_picnic_id(
     db: AsyncSession, picnic_ids: Iterable[str]
 ) -> tuple[dict[str, int], set[str]]:
-    """Packs in the house per Picnic product, and the barcodes counted for it.
-
-    A barcode belongs to a product through its stored EAN link, the catalog's
-    EAN pairing, or a restock rule on it -- the same sources the restock uses.
-    """
+    """Packs in the house per Picnic product, and the barcodes counted for it
+    (picnic_id_by_barcode)."""
     ids = set(picnic_ids)
     if not ids:
         return {}, set()
-    owner: dict[str, str] = {}
-    sources = (
-        select(PicnicEanLink.ean, PicnicEanLink.picnic_id).where(PicnicEanLink.picnic_id.in_(ids)),
-        select(PicnicProduct.ean, PicnicProduct.picnic_id).where(
-            PicnicProduct.picnic_id.in_(ids), PicnicProduct.ean.is_not(None)
-        ),
-        select(TrackedProduct.barcode, TrackedProduct.picnic_id).where(
-            TrackedProduct.picnic_id.in_(ids)
-        ),
-    )
-    for query in sources:  # earlier sources win
-        for barcode, picnic_id in (await db.execute(query)).all():
-            owner.setdefault(barcode, picnic_id)
+    owner = await picnic_id_by_barcode(db, ids)
     stock: dict[str, int] = defaultdict(int)
     if owner:
         rows = await db.execute(
@@ -351,6 +434,11 @@ async def stock_by_picnic_id(
         for barcode, quantity in rows.all():
             stock[owner[barcode]] += quantity
     return dict(stock), set(owner)
+
+
+async def counted_picnic_id(db: AsyncSession, barcode: str) -> str | None:
+    """picnic_id_by_barcode for one barcode, None without a product."""
+    return (await _owners(db, [barcode])).get(barcode)
 
 
 def _similar_stock(
@@ -366,6 +454,25 @@ def _similar_stock(
     ]
     hints.sort(key=lambda h: (-h.quantity, h.name))
     return hints[:3]
+
+
+async def _equivalent_stock(db: AsyncSession, picnic_ids: Iterable[str]) -> dict[str, list[StockHint]]:
+    """Per product, the rows in stock that count as it through a groomer's
+    "counts as" link (stock_by_picnic_id counts every linked barcode)."""
+    ids = set(picnic_ids)
+    if not ids:
+        return {}
+    rows = await db.execute(
+        select(PicnicEanLink.picnic_id, InventoryItem.name, InventoryItem.quantity)
+        .join(InventoryItem, InventoryItem.barcode == PicnicEanLink.ean)
+        .where(PicnicEanLink.source == "equivalent", PicnicEanLink.picnic_id.in_(ids),
+               InventoryItem.quantity > 0)
+        .order_by(InventoryItem.quantity.desc(), InventoryItem.name)
+    )
+    hints: dict[str, list[StockHint]] = defaultdict(list)
+    for picnic_id, name, quantity in rows.all():
+        hints[picnic_id].append(StockHint(name=name, quantity=quantity))
+    return hints
 
 
 @dataclass
@@ -392,6 +499,7 @@ async def compute_needs(
     uses: dict[str, list[NeedUse]] = defaultdict(list)
     names: dict[str, set[str]] = defaultdict(set)
     fallback_name: dict[str, str] = {}
+    unsure: set[str] = set()
     unlinked: dict[str, UnlinkedNeed] = {}
 
     for entry in await load_range(db, start, end):
@@ -414,8 +522,10 @@ async def compute_needs(
                 fallback_name.setdefault(
                     ingredient.picnic_id, ingredient.picnic_name or ingredient.name
                 )
+                if ingredient.link_state == "unsure":
+                    unsure.add(ingredient.picnic_id)
                 continue
-            key = normalize_name(ingredient.name) or ingredient.name.lower()
+            key = ingredient_key(ingredient.name)  # what link_ingredient links together
             row = unlinked.setdefault(
                 key, UnlinkedNeed(name=ingredient.name, ingredient_ids=[], amounts=[], uses=[])
             )
@@ -424,8 +534,11 @@ async def compute_needs(
             if ingredient.amount and ingredient.amount not in row.amounts:
                 row.amounts.append(ingredient.amount)
             row.uses.append(use)
+            if ingredient.link_state == "new":
+                row.auto_pending = True
 
     stock, counted = await stock_by_picnic_id(db, packs)
+    equivalent = await _equivalent_stock(db, packs)
     inventory = [
         (barcode, name, quantity)
         for barcode, name, quantity in (
@@ -467,6 +580,8 @@ async def compute_needs(
                 missing=max(0, needed - have - in_cart - on_the_way),
                 uses=uses[picnic_id],
                 similar_stock=_similar_stock(names[picnic_id], inventory, counted),
+                unsure=picnic_id in unsure,
+                equivalent_stock=equivalent.get(picnic_id, []),
             )
         )
     needs.items.sort(key=lambda item: (item.missing == 0, item.name.lower()))
