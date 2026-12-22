@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import replace
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
 from sqlalchemy import select
@@ -37,6 +37,10 @@ from app.services.tracked_products import is_synthetic_barcode, make_synthetic_b
 MATCH_FROM = 92.0
 #: What the history calls packs that somebody put away one by one.
 SCANNED_IN = ("scan-in", "add")
+#: Deliveries offered for booking in: groceries are put away soon, and a household that
+#: scans them in never marks one as imported. Each costs a request to Picnic.
+IMPORT_MAX_AGE = timedelta(days=14)
+IMPORT_KEEP = 5
 
 
 def _quantity(line: dict[str, Any], product: dict[str, Any]) -> int:
@@ -162,6 +166,13 @@ def _parse_delivery_time(detail: dict[str, Any]) -> datetime | None:
         return datetime.fromisoformat(start)
     except ValueError:
         return None
+
+
+def _long_ago(delivery: dict[str, Any]) -> bool:
+    came_at = _parse_delivery_time(delivery)
+    if came_at is None:
+        return False
+    return datetime.now(UTC) - (came_at if came_at.tzinfo else came_at.replace(tzinfo=UTC)) > IMPORT_MAX_AGE
 
 
 async def already_imported(session: AsyncSession, delivery_id: str) -> bool:
@@ -291,8 +302,10 @@ async def fetch_import_candidates(
             continue
         if (delivery_stub.get("status") or "COMPLETED").upper() != "COMPLETED":
             continue  # still on its way, or cancelled: nothing to put away
-        if await already_imported(session, delivery_id):
+        if _long_ago(delivery_stub) or await already_imported(session, delivery_id):
             continue
+        if len(deliveries) == IMPORT_KEEP:  # Picnic lists the newest first
+            break
 
         detail = await client.get_delivery(delivery_id)
         items_flat = merged_lines(detail)

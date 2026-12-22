@@ -1,12 +1,18 @@
 """Sanitized sample responses shaped like python-picnic-api2 output."""
 
+from datetime import UTC, datetime, timedelta
+
+#: Yesterday: the page offers only the deliveries of late for booking in. What the
+#: delivery itself says stays fixed, other tests count from there.
+_CAME = datetime.now(UTC).replace(microsecond=0) - timedelta(days=1)
+
 SAMPLE_DELIVERIES_SUMMARY = [
     {
         "delivery_id": "del-1",
         "status": "COMPLETED",
         "delivery_time": {
-            "start": "2026-04-04T10:00:00+00:00",
-            "end": "2026-04-04T10:30:00+00:00",
+            "start": _CAME.isoformat(),
+            "end": (_CAME + timedelta(minutes=30)).isoformat(),
         },
     },
 ]

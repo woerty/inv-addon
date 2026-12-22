@@ -77,3 +77,24 @@ async def test_packs_scanned_in_before(client, picnic):
         assert (await client.post("/api/inventory/scan-in", json={"barcode": "4000000000035"})).status_code == 200
     await page_books(client)
     assert (await stock())["4000000000035"] == 5
+
+
+async def test_only_the_deliveries_of_late_are_asked_for(client, picnic):
+    """A household that scans everything in never marks a delivery as imported."""
+    def stub(n, days, key="delivery_time", start="start"):
+        return {"delivery_id": f"d{n}", "status": "COMPLETED",
+                key: {start: (datetime.now(UTC) - timedelta(days=days)).isoformat()}}
+    picnic.get_deliveries.return_value = [
+        stub(1, 1), stub(2, 13, "slot", "window_start"), stub(3, 15), stub(4, 16, "slot", "window_start"), stub(5, 700)]
+    picnic.get_delivery.side_effect = lambda i: {**delivery(("s1", "Reis", 1)), "delivery_id": i}
+    answer = (await client.post("/api/picnic/import/fetch")).json()
+    assert [d["delivery_id"] for d in answer["deliveries"]] == ["d1", "d2"]
+    assert picnic.get_delivery.await_count == 2
+
+
+async def test_at_most_five_deliveries_are_asked_for(client, picnic):
+    picnic.get_deliveries.return_value = [{"delivery_id": f"d{n}", "status": "COMPLETED"} for n in range(9)]
+    picnic.get_delivery.side_effect = lambda i: {**delivery(("s1", "Reis", 1)), "delivery_id": i}
+    answer = (await client.post("/api/picnic/import/fetch")).json()
+    assert [d["delivery_id"] for d in answer["deliveries"]] == [f"d{n}" for n in range(5)]
+    assert picnic.get_delivery.await_count == 5
